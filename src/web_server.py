@@ -36,10 +36,12 @@ from urllib.parse import urlsplit
 try:
     import mini_agent
     import sessions
+    import confirm
 except ImportError:  # pragma: no cover - 直接运行时走这里
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import mini_agent
     import sessions
+    import confirm
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -354,9 +356,16 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                 raise ClientDisconnected() from exc
 
         # 需要确认时：把询问推给前端，等用户点允许 / 拒绝
-        confirm = None
+        confirm_callback = None
         if getattr(self.server, "require_confirm", True):
-            confirm = make_confirm_callback(emit)
+            confirm_callback = make_confirm_callback(emit)
+
+        # 子 agent 在别的进程里，它要写文件/执行命令时通过这个服务问用户。
+        # 只监听本机，端口随机，请求结束就关。
+        server = None
+        if confirm_callback is not None:
+            server = confirm.ConfirmServer(confirm_callback)
+            confirm.set_addr(server.addr)
 
         # 同一会话串行执行；快照用于浏览器断开时回滚半截对话
         with session.lock:
@@ -369,7 +378,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                     verbose=False,
                     history=session.history,
                     on_event=emit,
-                    on_confirm=confirm,
+                    on_confirm=confirm_callback,
                 )
             except ClientDisconnected:
                 # 跑到一半断开：本轮历史不完整，回滚，别污染下一轮
@@ -390,6 +399,9 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                     pass
             finally:
                 self.close_connection = True
+                if server is not None:
+                    server.close()
+                    confirm.set_addr(None)
 
 
 class AgentHTTPServer(ThreadingHTTPServer):

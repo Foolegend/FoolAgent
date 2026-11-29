@@ -43,6 +43,12 @@ except ImportError:  # 同上
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import compress
 
+try:
+    import confirm
+except ImportError:  # 同上
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import confirm
+
 
 # ─────────────────────────────────────────────
 # 配置
@@ -129,6 +135,7 @@ MAX_TOKENS = 8192
 MAX_LOOP = 30                    # 防止死循环
 MAX_CONTEXT_CHARS = 600_000     # 上下文上限：不做压缩，超了直接报错让人处理
 MAX_BASH_OUTPUT = 20000         # 单次输出上限，防止撑爆上下文
+MAX_DENIALS = 3                 # 用户连续拒绝几次后，提醒模型别再死磕这个方向
 WORKSPACE = Path.cwd().resolve() # 沙箱根目录
 
 # bash 白名单：只允许这些命令前缀
@@ -762,6 +769,11 @@ def _run_command(command, timeout):
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
     }
+    # 有确认服务的话，把地址传给子进程——它要执行有副作用的操作时，
+    # 得通过同一条通道回到用户那边去问。环境变量天然会往下传。
+    addr = confirm.get_addr()
+    if addr:
+        kwargs["env"] = {**os.environ, confirm.ADDR_ENV: addr}
     if os.name == "nt":
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
@@ -1126,6 +1138,8 @@ def run_agent(
     streaming = _supports_streaming(client)
     # 本步是否已经打印过文字（决定工具行要不要另起一行）
     printed = {"text": False}
+    # 用户连续拒绝了几次——被拒多了要让模型换个方向，别死磕
+    denied = {"count": 0}
 
     def handle_delta(kind, text):
         """处理一段增量文本：终端直接打印，Web 端转成事件。"""
@@ -1237,13 +1251,22 @@ def run_agent(
                     except Exception as e:
                         emit({"type": "error", "message": f"确认环节出错：{e}"})
                         approved = False
+                    if approved:
+                        denied["count"] = 0  # 批准了就重新算，这是"连续"被拒的次数
 
                 if not approved:
+                    denied["count"] += 1
+                    count = denied["count"]
                     result = (
-                        f"用户拒绝执行 {name} 操作（未经确认）。"
+                        f"用户拒绝执行 {name} 操作（未经确认，第 {count} 次被拒）。"
                         "不要重试同一个操作；如果这一步是必需的，"
                         "请先说明需要做什么、征得用户同意后再试。"
                     )
+                    if count >= MAX_DENIALS:
+                        result += (
+                            f"已经连续 {count} 次被拒绝，别再试这个方向了。"
+                            "请停下来向用户说明情况，给出别的方案或者直接问用户该怎么办。"
+                        )
                     emit({"type": "tool_denied", "id": block_id, "name": name})
                 elif name not in TOOL_IMPL:
                     result = f"错误：未知工具 {name}"
@@ -1370,8 +1393,21 @@ def interactive(client=None, verbose: bool = True) -> None:
     """
     if client is None:
         client = _build_client()
-    history = []
     confirmer = _make_confirmer()
+    # 确认服务：子 agent 在别的进程里，它要写文件/执行命令时通过这里问用户。
+    # 只监听本机，端口随机。
+    server = confirm.ConfirmServer(confirmer)
+    confirm.set_addr(server.addr)
+    try:
+        _interactive_loop(client, verbose, confirmer)
+    finally:
+        server.close()
+        confirm.set_addr(None)
+
+
+def _interactive_loop(client, verbose, confirmer) -> None:
+    """交互循环本体。单独拆出来是为了让确认服务能用 try/finally 关掉。"""
+    history = []
     print("\n交互模式已启动，直接输入问题回车发送。输入 /help 查看命令。")
 
     while True:

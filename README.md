@@ -114,6 +114,45 @@ pip install -r requirements.txt
 
 工作目录 = 当前目录，所有文件操作和命令都被限制在该目录内。
 
+## 子 Agent
+
+把一个自成一体的子任务交给一个**全新上下文**的 agent 去跑，父 agent 只收到它的总结——
+中间那堆读文件、跑命令的过程留在子进程里，父的上下文保持干净。
+
+```bash
+python .fool/skills/sub-agent/scripts/spawn.py "调研一下 src/ 的结构，告诉我有哪些模块、分别管什么"
+```
+
+它是父 agent 通过 `bash` 调的一个技能（`.fool/skills/sub-agent/`），
+所以**工具数量不变**，还是 read/write/edit/bash 四个。
+
+### 子 agent 也要问用户
+
+子 agent 的 `write` / `edit` / `bash` **同样逐次问用户**，不是自动放行。
+
+它自己问不到终端也问不到浏览器，所以父子进程之间有一条只监听本机的通道：
+
+```
+父进程                              子进程
+  │  tool_bash 注入 DAYU_CONFIRM_ADDR │
+  ├──────────────────────────────────►│
+  │                    要执行 write    │
+  │◄───────────────────────────────────┤ {"name":"write","input":{...}}
+  │  on_confirm() → 问用户（终端提示 / 网页确认卡片）
+  │  {"approved": true/false}          │
+  ├──────────────────────────────────►│
+```
+
+这样两种界面都自动支持——问用户这件事始终发生在用户真正在用的那个界面上。
+
+- 连不上通道（比如手动运行这个脚本）时，**一律拒绝**有副作用的操作，往安全的方向倒。
+- 只读操作（`read`）不打扰用户。
+- 最多嵌套 2 层，再多就拒绝，免得递归烧钱。
+- 用户连续拒绝 3 次后，拒绝消息会明确让模型换个方向，别死磕。
+
+实测：子 agent 想写文件被拒后，换成 `bash` 重定向再试一次，又被拒，
+最后没建出文件，而是把「我想做什么、为什么需要」汇报回父 agent。
+
 ## 长期记忆：跨会话
 
 对话历史只在当前会话有效，但有些东西是长期有效的——「用户偏好中文回复」、
@@ -374,6 +413,7 @@ src/skills.py           技能发现：扫描 .fool/skills/，生成给模型看
 src/sessions.py         会话持久化：对话历史落盘，重启后接得上
 src/memory.py           长期记忆：跨会话的偏好与项目约定
 src/compress.py         上下文压缩：瘦身旧工具输出 + 成对丢弃旧轮次
+src/confirm.py          跨进程确认通道：子 agent 通过它问用户
 src/web_server.py       浏览器对话框后端：标准库 HTTP + SSE 进度流 + 确认往返
 web/
   index.html            对话框页面
@@ -391,6 +431,7 @@ tests/
   test_sessions.py      会话持久化：落盘、重启续接、坏数据不炸
   test_memory.py        长期记忆：存取、注入 prompt、命令行
   test_compress.py      上下文压缩：瘦身、成对丢弃、API 不变量校验
+  test_subagent.py      子 agent：确认通道、权限、深度限制
   test_qiangpiao_skill.py  12306 技能：站名解析、席位归一化、离线解析
   test_web.py           on_event 事件契约 + HTTP/SSE 接口
   test_webapp.py        前端渲染（node + 最小 DOM，缺 node 时跳过）
@@ -401,6 +442,7 @@ tests/
 .fool/skills/
   fibonacci-bignum/     技能包：大整数斐波那契（原 Java 实现的唯一存活形态，见文末）
   qiangpiao-12306/      技能包：12306 余票查询 / 抢票
+  sub-agent/            技能包：子 agent（独立上下文跑子任务）
 ```
 
 实现严格对照 [`agent-design-plan.md`](./agent-design-plan.md) 的代码骨架：
@@ -421,6 +463,7 @@ schema 和系统提示词全部保持原样。
 | 内置标准库客户端自己解析 SSE | 官方 SDK 没装时也要能流式，不能只有装 SDK 才有流式 |
 | 新增 `src/skills.py`：扫描 `.fool/skills/` 生成技能索引 | 文档说「能力扩展靠 bash 调 CLI」，但没说 CLI 从哪来——索引让模型知道有哪些现成技能可用，工具数量不变 |
 | 新增 `src/memory.py`：跨会话长期记忆 | 文档 P2 的「持久化记忆（跨会话）」；记忆写 `.fool/memory.json`，内容每次调模型时拼进 system prompt，agent 用 `bash` 调 `memory.py add` 写入——依然不加工具 |
+| 新增 `.fool/skills/sub-agent/`：子 agent 走独立进程 | 文档 P2 的「子 Agent」；父子进程之间加一条只监听本机的确认通道（`src/confirm.py`），子 agent 的写文件/执行命令照样逐次问用户 |
 | 新增 `on_confirm` 钩子 | 文档 P1 的「工具调用确认」；写文件 / 执行命令之前先问，拒绝就不执行 |
 
 另有 4 处是**修 bug**（文档的约束表写了要求，但示例代码没实现或实现错了）：

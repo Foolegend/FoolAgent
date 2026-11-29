@@ -343,5 +343,54 @@ class WebConfirmTest(unittest.TestCase):
             thread.join(timeout=5)
 
 
+class DenialStreakTest(unittest.TestCase):
+    """连续被拒要让模型止损，别死磕。"""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name).resolve()
+        self._original_workspace = mini_agent.WORKSPACE
+        mini_agent.WORKSPACE = self.root
+        self.addCleanup(self._tmp.cleanup)
+        self.addCleanup(self._restore_workspace)
+
+    def _restore_workspace(self) -> None:
+        mini_agent.WORKSPACE = self._original_workspace
+
+    def test_denial_message_counts_and_escalates(self) -> None:
+        client = FakeClient([
+            FakeResponse([tool_use("write", {"path": "x.txt", "content": "hi"})], "tool_use"),
+            FakeResponse([tool_use("write", {"path": "y.txt", "content": "hi"})], "tool_use"),
+            FakeResponse([tool_use("write", {"path": "z.txt", "content": "hi"})], "tool_use"),
+            FakeResponse([text_block("不写了")], "end_turn"),
+        ])
+        mini_agent.run_agent(
+            "写文件", client=client, verbose=False, on_confirm=lambda name, args: False
+        )
+        results = [
+            call["messages"][-1]["content"][0]["content"]
+            for call in client.messages.calls[1:]
+        ]
+
+        self.assertIn("第 1 次被拒", results[0])
+        self.assertIn("第 2 次被拒", results[1])
+        # 第三次要明确让它停下来
+        self.assertIn("别再试这个方向", results[2])
+
+    def test_approval_resets_the_counter(self) -> None:
+        client = FakeClient([
+            FakeResponse([tool_use("write", {"path": "x.txt", "content": "hi"})], "tool_use"),
+            FakeResponse([tool_use("write", {"path": "y.txt", "content": "hi"})], "tool_use"),
+            FakeResponse([text_block("好了")], "end_turn"),
+        ])
+        answers = [False, True]
+        mini_agent.run_agent(
+            "写文件", client=client, verbose=False,
+            on_confirm=lambda name, args: answers.pop(0),
+        )
+        # 第二次被批准了，所以文件建出来了
+        self.assertTrue((self.root / "y.txt").exists())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
