@@ -6,6 +6,7 @@ import json
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -144,6 +145,7 @@ class WebServerTest(unittest.TestCase):
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self._wait_ready()
         self.addCleanup(self._stop_server)
 
     def _restore_workspace(self) -> None:
@@ -153,6 +155,21 @@ class WebServerTest(unittest.TestCase):
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=5)
+
+    def _wait_ready(self, timeout: float = 5.0) -> None:
+        """等服务真的能连上。
+
+        线程起来不等于端口已经在监听，全量跑测试时偶尔会撞上，
+        表现为请求报连接错误而不是断言失败。
+        """
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                with urllib.request.urlopen(self.base + "/api/info", timeout=1):
+                    return
+            except (urllib.error.URLError, OSError):
+                time.sleep(0.02)
+        raise AssertionError("测试服务器没能在 5 秒内就绪")
 
     # ── HTTP 辅助 ─────────────────────────────────────────
 
@@ -268,6 +285,56 @@ class WebServerTest(unittest.TestCase):
         third_call = self.client.messages.calls[-1]
         self.assertEqual([m["role"] for m in third_call["messages"]], ["user"])
         self.assertEqual(third_call["messages"][0]["content"], "重置后")
+
+    def test_history_survives_server_restart(self) -> None:
+        """重启服务后，拿着同一个 session_id 还能接着之前的对话。"""
+        self.stream_chat("重启前的话", session_id="persisted")
+
+        # 模拟重启：清掉内存里的会话，另起一个服务
+        web_server._sessions.clear()
+        second_client = FakeClient([
+            FakeResponse([text_block("重启后完成")], "end_turn"),
+        ])
+        second_server = web_server.create_server(
+            "127.0.0.1", 0, client=second_client, require_confirm=False
+        )
+        second_thread = threading.Thread(
+            target=second_server.serve_forever, daemon=True
+        )
+        second_thread.start()
+        second_base = f"http://127.0.0.1:{second_server.server_address[1]}"
+        try:
+            request = urllib.request.Request(
+                second_base + "/api/chat",
+                data=json.dumps(
+                    {"message": "重启后的话", "session_id": "persisted"}
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(request, timeout=15) as response:
+                for _ in response:
+                    pass
+        finally:
+            second_server.shutdown()
+            second_server.server_close()
+            second_thread.join(timeout=5)
+
+        sent = second_client.messages.calls[-1]["messages"]
+        # 第一轮带工具调用，所以历史是 user/assistant(tool_use)/user(tool_result)/assistant
+        self.assertEqual(sent[0]["role"], "user")
+        self.assertEqual(sent[0]["content"], "重启前的话")
+        self.assertEqual(sent[-1]["role"], "user")
+        self.assertEqual(sent[-1]["content"], "重启后的话")
+        self.assertGreaterEqual(len(sent), 4, "重启前的历史没有接上")
+
+    def test_unsafe_session_id_is_replaced(self) -> None:
+        """会话 id 会被当文件名，带 ../ 的一律换掉，不能写到别处。"""
+        events = self.stream_chat("试探", session_id="../../evil")
+        assigned = events[0]["session_id"]
+        self.assertNotIn("..", assigned)
+        self.assertNotIn("/", assigned)
+        self.assertFalse((self.root.parent / "evil.json").exists())
 
     def test_empty_message_is_rejected(self) -> None:
         status, payload = self.post_json("/api/chat", {"message": "   "})

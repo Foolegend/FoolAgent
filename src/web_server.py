@@ -35,9 +35,11 @@ from urllib.parse import urlsplit
 # 直接运行（python src/web_server.py）和从 run.py 导入（src 已加入 sys.path）都能工作
 try:
     import mini_agent
+    import sessions
 except ImportError:  # pragma: no cover - 直接运行时走这里
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import mini_agent
+    import sessions
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -88,20 +90,30 @@ _sessions_lock = threading.Lock()
 
 
 def get_session(session_id: str) -> Session:
-    """取出会话；没有就建一个。顺带做 LRU 淘汰。"""
+    """取出会话；内存里没有就从磁盘读回来，都没有才建新的。
+
+    这样重启服务后，浏览器 localStorage 里的 session_id 还能接上旧对话。
+    """
     with _sessions_lock:
         session = _sessions.pop(session_id, None)
         if session is None:
             session = Session()
+            session.history = sessions.load_history(mini_agent.WORKSPACE, session_id)
         _sessions[session_id] = session
         while len(_sessions) > MAX_SESSIONS:
             _sessions.popitem(last=False)
         return session
 
 
+def save_session(session_id: str, session: Session) -> None:
+    """把会话历史写到磁盘。写失败不影响本轮对话，只是下次接不上。"""
+    sessions.save_history(mini_agent.WORKSPACE, session_id, session.history)
+
+
 def reset_session(session_id: str) -> None:
     with _sessions_lock:
         _sessions.pop(session_id, None)
+    sessions.delete_history(mini_agent.WORKSPACE, session_id)
 
 
 class ClientDisconnected(Exception):
@@ -299,8 +311,8 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self.send_json(400, {"error": str(exc)})
             return
-        session_id = str(payload.get("session_id") or "").strip()[:128]
-        if session_id:
+        session_id = str(payload.get("session_id") or "").strip()
+        if sessions.is_valid_id(session_id):
             reset_session(session_id)
         self.send_json(200, {"ok": True})
 
@@ -316,7 +328,10 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             self.send_json(400, {"error": "消息不能为空"})
             return
 
-        session_id = str(payload.get("session_id") or "").strip()[:128] or uuid.uuid4().hex
+        # 会话 id 要当文件名用，只收窄字符集；前端给了怪值就换一个新的
+        session_id = str(payload.get("session_id") or "").strip()
+        if not sessions.is_valid_id(session_id):
+            session_id = uuid.uuid4().hex
         session = get_session(session_id)
 
         # 先发响应头，之后逐步往这条连接里写 SSE 事件
@@ -367,7 +382,8 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                 except ClientDisconnected:
                     pass
             else:
-                # 本轮已经跑完；前端此刻断开也不该丢历史
+                # 本轮已经跑完；先落盘再回 done，前端此刻断开也不该丢历史
+                save_session(session_id, session)
                 try:
                     emit({"type": "done", "text": reply})
                 except ClientDisconnected:

@@ -11,3 +11,9 @@ venv/
 
 # 环境变量与密钥
 .env
+
+# 会话历史（本地对话记录，不入库）
+.fool/sessions/
+
+# 技能运行时缓存（如站点编码表）
+.fool/skills/*/.cache/
