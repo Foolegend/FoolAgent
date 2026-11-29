@@ -120,11 +120,12 @@ pip install -r requirements.txt
 中间那堆读文件、跑命令的过程留在子进程里，父的上下文保持干净。
 
 ```bash
-python .fool/skills/sub-agent/scripts/spawn.py "调研一下 src/ 的结构，告诉我有哪些模块、分别管什么"
+python .fool/agent/sub-agent/scripts/spawn.py "调研一下 src/ 的结构，告诉我有哪些模块、分别管什么"
 ```
 
-它是父 agent 通过 `bash` 调的一个技能（`.fool/skills/sub-agent/`），
-所以**工具数量不变**，还是 read/write/edit/bash 四个。
+它住在 `.fool/agent/sub-agent/`，和 `.fool/skills/` 平级——因为它不是领域技能，
+是 **agent 自身的能力**（`skills/` 里是"能帮用户干的事"，`agent/` 里是"agent 自己的本事"）。
+父 agent 照样通过 `bash` 调它，所以**工具数量不变**，还是 read/write/edit/bash 四个。
 
 ### 子 agent 也要问用户
 
@@ -146,6 +147,7 @@ python .fool/skills/sub-agent/scripts/spawn.py "调研一下 src/ 的结构，�
 这样两种界面都自动支持——问用户这件事始终发生在用户真正在用的那个界面上。
 
 - 连不上通道（比如手动运行这个脚本）时，**一律拒绝**有副作用的操作，往安全的方向倒。
+- 非交互模式下同样拒绝：没有用户在场，就没有人能同意。
 - 只读操作（`read`）不打扰用户。
 - 最多嵌套 2 层，再多就拒绝，免得递归烧钱。
 - 用户连续拒绝 3 次后，拒绝消息会明确让模型换个方向，别死磕。
@@ -196,44 +198,51 @@ python src/memory.py clear --yes
 - 最多 200 条，每条 500 字，超了丢最旧的。
 - 写入用「临时文件 + `os.replace`」原子操作；文件坏了就当没有记忆，不会让对话崩掉。
 
-## 技能：`.fool/skills/`
+## 技能：`.fool/skills/` 和 `.fool/agent/`
 
-技能包就是一个目录，里面有 `SKILL.md`（说明）和可选的 `scripts/`、`references/`：
+能力包就是一个目录，里面有 `SKILL.md`（说明）和可选的 `scripts/`、`references/`：
 
 ```
-.fool/skills/<名字>/
+.fool/skills/<名字>/      领域技能：能帮用户干的事
   SKILL.md            # 头部 frontmatter 写 name / description
   scripts/...         # 可以直接跑的脚本
   references/...      # 参考资料
+
+.fool/agent/<名字>/       agent 自身的能力：agent 自己的本事
+  SKILL.md
+  scripts/...
 ```
 
-启动时（准确说是每次调模型时）扫一遍工作区里的 `.fool/skills/`，
-把技能索引拼进 system prompt：
+两类目录都会被扫进 system prompt 的索引，但**分成两组显示**——
+一个是"能帮用户干的事"，一个是"agent 自己的能力"，混在一起模型容易分不清：
 
 ```
 可用技能（从工作区的技能包里发现的）：
 - fibonacci-bignum：计算大整数斐波那契数列与前 N 项之和……
   说明文件：.fool/skills/fibonacci-bignum/SKILL.md
   可以直接跑的脚本：.fool/skills/fibonacci-bignum/scripts/fibonacci.py
-  参考资料：.fool/skills/fibonacci-bignum/references/bignum-add.md
 - qiangpiao-12306：查询 12306 火车票余票、站点编码，并在有余票时自动抢票下单……
   说明文件：.fool/skills/qiangpiao-12306/SKILL.md
-  可以直接跑的脚本：.fool/skills/qiangpiao-12306/scripts/qiangpiao.py
-  参考资料：.fool/skills/qiangpiao-12306/references/api-notes.md
+
+agent 自身的能力（从 .fool/agent/ 下发现的）：
+- sub-agent：把一个自成一体的子任务交给一个全新上下文的 agent 去完成……
+  说明文件：.fool/agent/sub-agent/SKILL.md
+  可以直接跑的脚本：.fool/agent/sub-agent/scripts/spawn.py
 需要某个技能时，先 read 它的说明文件，再按说明用 bash 调它的脚本；不要自己另写一份。
 ```
 
-**工具数量没有变**，还是 read / write / edit / bash 四个——模型要跑技能脚本，
+**工具数量没有变**，还是 read / write / edit / bash 四个——模型要跑能力脚本，
 照旧用 `bash` 调。这正是文档里说的「能力扩展靠 bash 调 CLI，而不是不断加工具」。
 
-放了新技能包不用重启，下次提问就能用上。
+放了新能力包不用重启，下次提问就能用上。
 
-现在有两个技能包：
+现在有三个能力包：
 
-| 技能 | 干什么 | 依赖 |
-|------|--------|------|
-| [`fibonacci-bignum`](./.fool/skills/fibonacci-bignum/SKILL.md) | 大整数斐波那契（原 Java 实现的唯一存活形态） | 纯标准库 |
-| [`qiangpiao-12306`](./.fool/skills/qiangpiao-12306/SKILL.md) | 12306 余票查询 / 抢票 | 查询纯标准库；抢票需 selenium |
+| 能力 | 住在哪 | 干什么 | 依赖 |
+|------|--------|--------|------|
+| [`fibonacci-bignum`](./.fool/skills/fibonacci-bignum/SKILL.md) | `skills/` | 大整数斐波那契（原 Java 实现的唯一存活形态） | 纯标准库 |
+| [`qiangpiao-12306`](./.fool/skills/qiangpiao-12306/SKILL.md) | `skills/` | 12306 余票查询 / 抢票 | 查询纯标准库；抢票需 selenium |
+| [`sub-agent`](./.fool/agent/sub-agent/SKILL.md) | `agent/` | 派子 agent 出去跑独立上下文的子任务 | 纯标准库 |
 
 ## 操作确认
 
@@ -249,7 +258,8 @@ python src/memory.py clear --yes
 - 交互式终端：逐次询问，回 `y` 允许，其它一律拒绝；
   拒绝后不会执行，模型会收到「用户拒绝执行」，让它换个做法而不是重试。
 - `/yes` 切换成本会话自动允许，`/ask` 切回来。
-- 非交互终端（管道、脚本）没法问人，自动放行并打印一次说明。
+- 非交互终端（管道、脚本）**问不到人就拒绝**——有副作用的操作没有人的同意
+  就不该做。确实要无头运行时，显式设 `DAYU_ASSUME_YES=1` 放行。
 
 网页版会弹一张确认卡片，点「允许 / 拒绝」：
 
@@ -409,7 +419,7 @@ docker run --rm -it \
 
 ```
 src/mini_agent.py       Agent 核心：四个原子工具 + 沙箱 + Agent Loop + 流式输出 + 操作确认
-src/skills.py           技能发现：扫描 .fool/skills/，生成给模型看的索引
+src/skills.py           能力发现：扫 .fool/skills/ 和 .fool/agent/，生成给模型看的索引
 src/sessions.py         会话持久化：对话历史落盘，重启后接得上
 src/memory.py           长期记忆：跨会话的偏好与项目约定
 src/compress.py         上下文压缩：瘦身旧工具输出 + 成对丢弃旧轮次
@@ -440,9 +450,10 @@ tests/
   test_live.py          真实 API 集成测试（需要凭据，默认跳过）
   webapp_harness.js     给 web/app.js 套的最小 DOM（配合 test_webapp.py）
 .fool/skills/
-  fibonacci-bignum/     技能包：大整数斐波那契（原 Java 实现的唯一存活形态，见文末）
-  qiangpiao-12306/      技能包：12306 余票查询 / 抢票
-  sub-agent/            技能包：子 agent（独立上下文跑子任务）
+  fibonacci-bignum/     领域技能：大整数斐波那契（原 Java 实现的唯一存活形态，见文末）
+  qiangpiao-12306/      领域技能：12306 余票查询 / 抢票
+.fool/agent/
+  sub-agent/            agent 自身的能力：子 agent（独立上下文跑子任务）
 ```
 
 实现严格对照 [`agent-design-plan.md`](./agent-design-plan.md) 的代码骨架：
@@ -461,9 +472,9 @@ schema 和系统提示词全部保持原样。
 | `MODEL`/`BASE_URL`/`AUTH_TOKEN` 从 `.env` 读取 | 原本硬编码 `claude-sonnet-4-5` + 读 `ANTHROPIC_API_KEY`，无法指向兼容网关 |
 | 模型调用改成流式（`create(stream=True)`） | 文档 P0 提到「流式输出」，原示例代码是一次性返回，用户要干等整轮生成完 |
 | 内置标准库客户端自己解析 SSE | 官方 SDK 没装时也要能流式，不能只有装 SDK 才有流式 |
-| 新增 `src/skills.py`：扫描 `.fool/skills/` 生成技能索引 | 文档说「能力扩展靠 bash 调 CLI」，但没说 CLI 从哪来——索引让模型知道有哪些现成技能可用，工具数量不变 |
+| 新增 `src/skills.py`：扫描 `.fool/skills/` 和 `.fool/agent/` 生成能力索引 | 文档说「能力扩展靠 bash 调 CLI」，但没说 CLI 从哪来——索引让模型知道有哪些现成技能可用，工具数量不变 |
 | 新增 `src/memory.py`：跨会话长期记忆 | 文档 P2 的「持久化记忆（跨会话）」；记忆写 `.fool/memory.json`，内容每次调模型时拼进 system prompt，agent 用 `bash` 调 `memory.py add` 写入——依然不加工具 |
-| 新增 `.fool/skills/sub-agent/`：子 agent 走独立进程 | 文档 P2 的「子 Agent」；父子进程之间加一条只监听本机的确认通道（`src/confirm.py`），子 agent 的写文件/执行命令照样逐次问用户 |
+| 新增 `.fool/agent/sub-agent/`（与 skills 平级）：子 agent 走独立进程 | 文档 P2 的「子 Agent」；父子进程之间加一条只监听本机的确认通道（`src/confirm.py`），子 agent 的写文件/执行命令照样逐次问用户 |
 | 新增 `on_confirm` 钩子 | 文档 P1 的「工具调用确认」；写文件 / 执行命令之前先问，拒绝就不执行 |
 
 另有 4 处是**修 bug**（文档的约束表写了要求，但示例代码没实现或实现错了）：

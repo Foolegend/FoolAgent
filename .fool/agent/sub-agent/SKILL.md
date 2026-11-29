@@ -9,16 +9,16 @@ description: 把一个自成一体的子任务交给一个全新上下文的 age
 只拿回它的**总结**——中间那堆读文件、跑命令的过程留在子进程里，
 父的上下文保持干净。
 
-技能就是单个脚本 `.fool/skills/sub-agent/scripts/spawn.py`，用 Python 调用：
+技能就是单个脚本 `.fool/agent/sub-agent/scripts/spawn.py`，用 Python 调用：
 
 ```bash
-python .fool/skills/sub-agent/scripts/spawn.py "调研一下 src/ 的结构，告诉我有哪些模块、分别管什么"
+python .fool/agent/sub-agent/scripts/spawn.py "调研一下 src/ 的结构，告诉我有哪些模块、分别管什么"
 ```
 
 想看子 agent 的每一步（默认只给最终总结，加了会污染父的上下文）：
 
 ```bash
-python .fool/skills/sub-agent/scripts/spawn.py --show-steps "..."
+python .fool/agent/sub-agent/scripts/spawn.py --show-steps "..."
 ```
 
 ## 什么时候用
@@ -62,10 +62,20 @@ python .fool/skills/sub-agent/scripts/spawn.py --show-steps "..."
 ## 目录结构
 
 ```
-.fool/skills/sub-agent/
+.fool/agent/sub-agent/
   SKILL.md
   scripts/
     spawn.py           # 实现（单文件）
 ```
 
 确认通道的实现在 `src/confirm.py`（父子进程之间那套本地服务）。
+
+## 放在哪
+
+这个能力住在 `.fool/agent/` 下，和 `.fool/skills/` 平级——因为它不是领域技能，
+是 **agent 自身的能力**：
+
+- `.fool/skills/` 能帮用户干的事（查火车票、算斐波那契）
+- `.fool/agent/` agent 自己的能力（派子 agent 出去干活）
+
+两处都会被扫进 system prompt 的索引，但分成两组显示。

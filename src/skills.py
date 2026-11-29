@@ -21,10 +21,18 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-# 技能包所在目录（相对工作区根目录）
+# 领域技能包所在目录（相对工作区根目录）
 SKILLS_DIR = Path(".fool") / "skills"
+# agent 自身的能力所在目录——和 skills 平级，但性质不同：
+#   skills/ 里是"能帮用户干的事"（查火车票、算斐波那契）
+#   agent/  里是"agent 自己的能力"（派子 agent 出去干活）
+AGENT_DIR = Path(".fool") / "agent"
 # 技能说明文件
 SKILL_FILE = "SKILL.md"
+
+# 索引里两类能力的标题
+SKILL_TITLE = "可用技能（从工作区的技能包里发现的）"
+AGENT_TITLE = "agent 自身的能力（从 .fool/agent/ 下发现的）"
 
 _FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*(?:\n|\Z)", re.DOTALL)
 
@@ -38,6 +46,7 @@ class Skill:
     manifest: str = ""        # SKILL.md 的相对路径
     scripts: list = field(default_factory=list)
     references: list = field(default_factory=list)
+    kind: str = "skill"       # skill（领域能力）还是 agent（agent 自身能力）
 
 
 def _parse_frontmatter(text: str) -> dict:
@@ -86,13 +95,8 @@ def _list_files(directory: Path, base: Path) -> list:
     )
 
 
-def find_skills(base=None, skills_dir=None) -> list:
-    """扫描技能目录，返回技能列表（按名字排序）。
-
-    没有技能目录、或目录是空的，都返回空列表——这是正常情况，不是错误。
-    """
-    root = Path(base) if base is not None else Path.cwd()
-    directory = root / (skills_dir if skills_dir is not None else SKILLS_DIR)
+def _scan_dir(root: Path, directory: Path, kind: str) -> list:
+    """扫一个目录下的技能包。"""
     if not directory.is_dir():
         return []
 
@@ -112,7 +116,27 @@ def find_skills(base=None, skills_dir=None) -> list:
             manifest=_relative(manifest, root),
             scripts=_list_files(entry / "scripts", root),
             references=_list_files(entry / "references", root),
+            kind=kind,
         ))
+    return skills
+
+
+def find_skills(base=None, skills_dir=None, agent_dir=None) -> list:
+    """扫描技能目录，返回技能列表。
+
+    两个来源：
+      .fool/skills/  领域技能——能帮用户干的事
+      .fool/agent/   agent 自身的能力——派子 agent 出去干活
+
+    没有这些目录、或目录是空的，都返回空列表——这是正常情况，不是错误。
+    """
+    root = Path(base) if base is not None else Path.cwd()
+    skills = _scan_dir(
+        root, root / (skills_dir if skills_dir is not None else SKILLS_DIR), "skill"
+    )
+    skills += _scan_dir(
+        root, root / (agent_dir if agent_dir is not None else AGENT_DIR), "agent"
+    )
     return skills
 
 
@@ -125,14 +149,22 @@ def format_index(skills) -> str:
     if not skills:
         return ""
 
-    lines = ["可用技能（从工作区的技能包里发现的）："]
-    for skill in skills:
-        lines.append(f"- {skill.name}：{skill.description}")
-        lines.append(f"  说明文件：{skill.manifest}")
-        if skill.scripts:
-            lines.append(f"  可以直接跑的脚本：{'、'.join(skill.scripts)}")
-        if skill.references:
-            lines.append(f"  参考资料：{'、'.join(skill.references)}")
+    lines = []
+    for kind, title in (("skill", SKILL_TITLE), ("agent", AGENT_TITLE)):
+        group = [skill for skill in skills if skill.kind == kind]
+        if not group:
+            continue
+        lines.append(title)
+        for skill in group:
+            lines.append(f"- {skill.name}：{skill.description}")
+            lines.append(f"  说明文件：{skill.manifest}")
+            if skill.scripts:
+                lines.append(f"  可以直接跑的脚本：{'、'.join(skill.scripts)}")
+            if skill.references:
+                lines.append(f"  参考资料：{'、'.join(skill.references)}")
+        lines.append("")
+    if lines:
+        lines.pop()  # 去掉末尾空行
     lines.append(
         "需要某个技能时，先 read 它的说明文件，再按说明用 bash 调它的脚本；"
         "不要自己另写一份。"
@@ -140,6 +172,6 @@ def format_index(skills) -> str:
     return "\n".join(lines)
 
 
-def index_for(base=None, skills_dir=None) -> str:
+def index_for(base=None, skills_dir=None, agent_dir=None) -> str:
     """一步到位：扫描 + 拼索引。没有技能时返回空字符串。"""
-    return format_index(find_skills(base, skills_dir))
+    return format_index(find_skills(base, skills_dir, agent_dir))

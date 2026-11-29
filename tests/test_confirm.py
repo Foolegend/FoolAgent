@@ -175,13 +175,21 @@ class TerminalConfirmTest(unittest.TestCase):
             with mock.patch("builtins.input", side_effect=AssertionError("不该问")):
                 self.assertTrue(confirmer("bash", {"command": "ls"}))
 
-    def test_non_interactive_terminal_auto_approves(self) -> None:
-        """管道里没法问人，只能放行（并提示一次）。"""
+    def test_non_interactive_terminal_denies(self) -> None:
+        """管道里没法问人 -> 拒绝有副作用的操作（问不到人就没有同意）。"""
         confirmer = mini_agent._make_confirmer()
         with mock.patch("mini_agent._stdin_is_interactive", return_value=False):
             with mock.patch("builtins.input", side_effect=AssertionError("不该问")):
-                self.assertTrue(confirmer("bash", {"command": "ls"}))
+                self.assertFalse(confirmer("bash", {"command": "ls"}))
         self.assertTrue(confirmer.state["warned"])
+
+    def test_assume_yes_env_opts_into_auto_approve(self) -> None:
+        """真要无头运行时，显式设环境变量放行。"""
+        confirmer = mini_agent._make_confirmer()
+        with mock.patch.dict("os.environ", {mini_agent.ASSUME_YES_ENV: "1"}):
+            with mock.patch("mini_agent._stdin_is_interactive", return_value=False):
+                with mock.patch("builtins.input", side_effect=AssertionError("不该问")):
+                    self.assertTrue(confirmer("bash", {"command": "ls"}))
 
     def test_describe_tool_is_human_readable(self) -> None:
         self.assertIn("ls", mini_agent._describe_tool("bash", {"command": "ls"}))

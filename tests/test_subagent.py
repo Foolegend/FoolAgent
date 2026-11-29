@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT / "src"))
 import confirm  # noqa: E402
 import mini_agent  # noqa: E402
 
-SPAWN = ROOT / ".fool" / "skills" / "sub-agent" / "scripts" / "spawn.py"
+SPAWN = ROOT / ".fool" / "agent" / "sub-agent" / "scripts" / "spawn.py"
 
 
 def _load_spawn():
@@ -237,6 +237,20 @@ class SpawnScriptTest(unittest.TestCase):
         index = skills.index_for(ROOT)
         self.assertIn("sub-agent", index)
         self.assertIn("spawn.py", index)
+
+    def test_sub_agent_is_grouped_separately_from_domain_skills(self) -> None:
+        """子 agent 属于 agent 自身的能力，不能和领域技能混在一组。"""
+        import skills
+
+        found = {skill.name: skill for skill in skills.find_skills(ROOT)}
+        self.assertEqual(found["sub-agent"].kind, "agent")
+        self.assertEqual(found["fibonacci-bignum"].kind, "skill")
+
+        index = skills.index_for(ROOT)
+        self.assertIn(skills.AGENT_TITLE, index)
+        self.assertIn(skills.SKILL_TITLE, index)
+        # 两组是分开的，agent 那一组在后面
+        self.assertLess(index.index(skills.SKILL_TITLE), index.index(skills.AGENT_TITLE))
 
 
 if __name__ == "__main__":

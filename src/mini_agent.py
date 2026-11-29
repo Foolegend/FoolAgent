@@ -136,6 +136,7 @@ MAX_LOOP = 30                    # 防止死循环
 MAX_CONTEXT_CHARS = 600_000     # 上下文上限：不做压缩，超了直接报错让人处理
 MAX_BASH_OUTPUT = 20000         # 单次输出上限，防止撑爆上下文
 MAX_DENIALS = 3                 # 用户连续拒绝几次后，提醒模型别再死磕这个方向
+ASSUME_YES_ENV = "DAYU_ASSUME_YES"   # 无头运行时显式放行有副作用的操作
 WORKSPACE = Path.cwd().resolve() # 沙箱根目录
 
 # bash 白名单：只允许这些命令前缀
@@ -1355,8 +1356,9 @@ def _stdin_is_interactive() -> bool:
 def _make_confirmer(auto_yes: bool = False):
     """做一个确认回调：写文件 / 改文件 / 执行命令之前先问用户。
 
-    回调里读的是同一个 stdin，所以只能在交互式终端里用；
-    非交互（管道、脚本）时自动放行，并打印一次说明。
+    回调里读的是同一个 stdin，所以只能在交互式终端里用。
+    非交互（管道、脚本）时**问不到人就拒绝**——有副作用的操作没有人的
+    同意就不该做。真要无头运行，显式设 DAYU_ASSUME_YES=1 放行。
     """
     state = {"auto": auto_yes, "warned": False}
 
@@ -1364,12 +1366,21 @@ def _make_confirmer(auto_yes: bool = False):
         if state["auto"]:
             return True
         if not _stdin_is_interactive():
+            if os.environ.get(ASSUME_YES_ENV):
+                if not state["warned"]:
+                    print(
+                        f"\n（非交互终端，且设了 {ASSUME_YES_ENV}："
+                        "自动允许写文件 / 执行命令）"
+                    )
+                    state["warned"] = True
+                return True
             if not state["warned"]:
                 print(
-                    "\n（非交互终端，无法逐次确认：本次自动允许写文件 / 执行命令）"
+                    f"\n（非交互终端，没法逐次确认：拒绝写文件 / 执行命令。"
+                    f"确实要无头运行的话，设 {ASSUME_YES_ENV}=1）"
                 )
                 state["warned"] = True
-            return True
+            return False
         print(f"\n※ 需要确认：{_describe_tool(name, args)}")
         try:
             answer = input("  允许执行吗？[y/N] ").strip().lower()
