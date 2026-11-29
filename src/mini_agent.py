@@ -31,6 +31,12 @@ except ImportError:  # 直接运行本文件时，src 不一定在 sys.path 里
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import skills
 
+try:
+    import memory
+except ImportError:  # 同上
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import memory
+
 
 # ─────────────────────────────────────────────
 # 配置
@@ -979,17 +985,30 @@ CONFIRM_TOOLS = {"write", "edit", "bash"}
 
 
 def build_system_prompt(workspace=None) -> str:
-    """system prompt = 基础原则 + （发现技能时）技能索引。
+    """system prompt = 基础原则 + 跨会话记忆 + （发现技能时）技能索引。
 
-    技能索引每次调用时现扫：放了新技能包不用重启就能用。
+    两块上下文每次调用时现取：记了新东西、放了新技能包，下次提问就生效。
     """
-    index = skills.index_for(workspace if workspace is not None else WORKSPACE)
-    if not index:
+    base = Path(workspace) if workspace is not None else WORKSPACE
+
+    blocks = []
+    # 记忆放前面：它说的是"你是谁、用户要什么"，比技能索引更贴近对话
+    # 脚本不在工作区里（比如跑在临时目录），就别教模型怎么调它
+    cli = "src/memory.py" if (base / "src" / "memory.py").is_file() else None
+    memory_block = memory.prompt_block(base, cli=cli)
+    if memory_block:
+        blocks.append(memory_block)
+    skills_block = skills.index_for(base)
+    if skills_block:
+        blocks.append(skills_block)
+
+    if not blocks:
         return SYSTEM_PROMPT
+    extra = "\n\n".join(blocks)
     marker = "\n\n工作原则："
     if marker in SYSTEM_PROMPT:
-        return SYSTEM_PROMPT.replace(marker, f"\n\n{index}{marker}", 1)
-    return f"{SYSTEM_PROMPT}\n\n{index}"
+        return SYSTEM_PROMPT.replace(marker, f"\n\n{extra}{marker}", 1)
+    return f"{SYSTEM_PROMPT}\n\n{extra}"
 
 
 # ─────────────────────────────────────────────
@@ -1249,6 +1268,7 @@ def run_agent(
 
 REPL_HELP = """命令：
   /clear   清空对话历史（上下文超限时用）
+  /memory  查看跨会话长期记忆
   /yes     本会话内自动允许写文件 / 执行命令
   /ask     恢复逐次询问（默认）
   /help    显示本帮助
@@ -1357,6 +1377,15 @@ def interactive(client=None, verbose: bool = True) -> None:
             continue
         if command == "/help":
             print(REPL_HELP)
+            continue
+        if command == "/memory":
+            entries = memory.load(WORKSPACE)
+            if not entries:
+                print("（还没有长期记忆）")
+            else:
+                print(f"长期记忆（{len(entries)} 条）：")
+                for entry in entries:
+                    print(f"  {entry.id:<5} {entry.text}")
             continue
         if command == "/yes":
             confirmer.state["auto"] = True

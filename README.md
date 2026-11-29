@@ -114,6 +114,49 @@ pip install -r requirements.txt
 
 工作目录 = 当前目录，所有文件操作和命令都被限制在该目录内。
 
+## 长期记忆：跨会话
+
+对话历史只在当前会话有效，但有些东西是长期有效的——「用户偏好中文回复」、
+「这个项目用 pnpm 不用 npm」。这些记在 `.fool/memory.json` 里，
+**换个会话、隔几天再聊都还在**。
+
+```json
+{
+  "version": 1,
+  "updated": "2026-11-29T13:57:01",
+  "entries": [
+    {"id": "m1", "text": "本项目约定：所有 Python 代码都必须写 type hints",
+     "created": "2026-11-29T13:57:01"}
+  ]
+}
+```
+
+Agent 用 `bash` 调它写记忆，**不新增工具**（工具永远只有 4 个）：
+
+```bash
+python src/memory.py add "本项目约定：所有 Python 代码都必须写 type hints"
+python src/memory.py list
+python src/memory.py forget m1
+python src/memory.py clear --yes
+```
+
+记忆内容每次调模型时拼进 system prompt，所以模型天然知道这些约定：
+
+```
+长期记忆（跨会话保留，记的是用户偏好和项目约定这类长期有效的东西）：
+- [m1] 本项目约定：所有 Python 代码都必须写 type hints
+要记一条：python src/memory.py add "内容"；看全部：python src/memory.py list；……
+```
+
+终端里 `/memory` 也能看。记忆文件在 `.gitignore` 里（本地个人数据，不入库）。
+
+写记忆的几条规矩：
+
+- 只记**长期有效**的东西：用户偏好、项目约定。一次性信息不值得记。
+- 不记密码、密钥这类东西。
+- 最多 200 条，每条 500 字，超了丢最旧的。
+- 写入用「临时文件 + `os.replace`」原子操作；文件坏了就当没有记忆，不会让对话崩掉。
+
 ## 技能：`.fool/skills/`
 
 技能包就是一个目录，里面有 `SKILL.md`（说明）和可选的 `scripts/`、`references/`：
@@ -329,6 +372,7 @@ docker run --rm -it \
 src/mini_agent.py       Agent 核心：四个原子工具 + 沙箱 + Agent Loop + 流式输出 + 操作确认
 src/skills.py           技能发现：扫描 .fool/skills/，生成给模型看的索引
 src/sessions.py         会话持久化：对话历史落盘，重启后接得上
+src/memory.py           长期记忆：跨会话的偏好与项目约定
 src/web_server.py       浏览器对话框后端：标准库 HTTP + SSE 进度流 + 确认往返
 web/
   index.html            对话框页面
@@ -344,6 +388,7 @@ tests/
   test_skills.py        技能发现：frontmatter 解析、索引、拼进 system prompt
   test_confirm.py       操作确认：核心逻辑、终端提示、网页确认往返
   test_sessions.py      会话持久化：落盘、重启续接、坏数据不炸
+  test_memory.py        长期记忆：存取、注入 prompt、命令行
   test_qiangpiao_skill.py  12306 技能：站名解析、席位归一化、离线解析
   test_web.py           on_event 事件契约 + HTTP/SSE 接口
   test_webapp.py        前端渲染（node + 最小 DOM，缺 node 时跳过）
@@ -373,6 +418,7 @@ schema 和系统提示词全部保持原样。
 | 模型调用改成流式（`create(stream=True)`） | 文档 P0 提到「流式输出」，原示例代码是一次性返回，用户要干等整轮生成完 |
 | 内置标准库客户端自己解析 SSE | 官方 SDK 没装时也要能流式，不能只有装 SDK 才有流式 |
 | 新增 `src/skills.py`：扫描 `.fool/skills/` 生成技能索引 | 文档说「能力扩展靠 bash 调 CLI」，但没说 CLI 从哪来——索引让模型知道有哪些现成技能可用，工具数量不变 |
+| 新增 `src/memory.py`：跨会话长期记忆 | 文档 P2 的「持久化记忆（跨会话）」；记忆写 `.fool/memory.json`，内容每次调模型时拼进 system prompt，agent 用 `bash` 调 `memory.py add` 写入——依然不加工具 |
 | 新增 `on_confirm` 钩子 | 文档 P1 的「工具调用确认」；写文件 / 执行命令之前先问，拒绝就不执行 |
 
 另有 4 处是**修 bug**（文档的约束表写了要求，但示例代码没实现或实现错了）：

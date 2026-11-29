@@ -409,6 +409,6 @@ Agent：
 | P1 | 上下文压缩 | 中，见上面 `trim_messages` | ❌ 不做：超阈值直接报错让人手动处理 |
 | P1 | 工具调用确认（写操作前问你） | 低，在 `TOOL_IMPL` 分发前插钩子 | ✅ 已做：`run_agent(on_confirm=...)`，终端逐次询问、网页弹确认卡片；`/yes` 可切自动允许 |
 | P2 | 子 Agent（并行任务） | 高，需要进程管理 | ❌ 未做 |
-| P2 | 持久化记忆（跨会话） | 中，写个 `memory.json` | ❌ 未做 |
+| P2 | 持久化记忆（跨会话） | 中，写个 `memory.json` | ✅ 已做：`src/memory.py`，记忆落 `.fool/memory.json`，内容每次调模型时拼进 system prompt；agent 用 `bash` 调 `memory.py add` 写入，不加工具 |
 
 需要我帮你加流式输出和交互式 REPL 吗？加了之后就能像 Claude Code 那样连续对话了。

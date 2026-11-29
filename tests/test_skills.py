@@ -128,10 +128,15 @@ class SystemPromptTest(unittest.TestCase):
         self.root = Path(self._tmp.name).resolve()
         self.addCleanup(self._tmp.cleanup)
 
-    def test_prompt_without_skills_is_unchanged(self) -> None:
-        self.assertEqual(
-            mini_agent.build_system_prompt(self.root), mini_agent.SYSTEM_PROMPT
-        )
+    def test_prompt_without_skills_has_no_skill_index(self) -> None:
+        """没有技能包时，prompt 里不该出现技能索引。
+
+        （记忆块始终在，那是另一个特性，见 test_memory.py。）
+        """
+        prompt = mini_agent.build_system_prompt(self.root)
+        self.assertNotIn("可用技能", prompt)
+        self.assertIn("工作原则", prompt)
+        self.assertIn("先读后改", prompt)
 
     def test_prompt_with_skills_contains_index(self) -> None:
         skill_dir = self.root / ".fool" / "skills" / "demo-skill"

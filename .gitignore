@@ -17,3 +17,6 @@ venv/
 
 # 技能运行时缓存（如站点编码表）
 .fool/skills/*/.cache/
+
+# 长期记忆（本地个人数据，不入库）
+.fool/memory.json
