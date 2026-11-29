@@ -373,6 +373,7 @@ src/mini_agent.py       Agent 核心：四个原子工具 + 沙箱 + Agent Loop 
 src/skills.py           技能发现：扫描 .fool/skills/，生成给模型看的索引
 src/sessions.py         会话持久化：对话历史落盘，重启后接得上
 src/memory.py           长期记忆：跨会话的偏好与项目约定
+src/compress.py         上下文压缩：瘦身旧工具输出 + 成对丢弃旧轮次
 src/web_server.py       浏览器对话框后端：标准库 HTTP + SSE 进度流 + 确认往返
 web/
   index.html            对话框页面
@@ -389,6 +390,7 @@ tests/
   test_confirm.py       操作确认：核心逻辑、终端提示、网页确认往返
   test_sessions.py      会话持久化：落盘、重启续接、坏数据不炸
   test_memory.py        长期记忆：存取、注入 prompt、命令行
+  test_compress.py      上下文压缩：瘦身、成对丢弃、API 不变量校验
   test_qiangpiao_skill.py  12306 技能：站名解析、席位归一化、离线解析
   test_web.py           on_event 事件契约 + HTTP/SSE 接口
   test_webapp.py        前端渲染（node + 最小 DOM，缺 node 时跳过）
@@ -436,8 +438,12 @@ schema 和系统提示词全部保持原样。
 
 ## 设计取舍
 
-- **不做上下文压缩**：超过阈值直接报错让人手动处理。自动摘要会丢信息，
-  而丢的往往正是最需要的（比如某个函数签名）。
+- **上下文压缩只丢过期的东西，不做自动摘要**：超 600k 字符时，先把**旧**的工具
+  输出换成「（已省略，原 N 字符）」+ 开头一小段；还不够就成对丢弃旧轮次。
+  模型自己的推理（text/thinking 块）一个字不动——函数签名、思考过程都在那儿。
+  调模型做摘要会丢信息、会幻觉、还多一次 API 调用，不划算。
+  压缩完会校验 `tool_use`/`tool_result` 配对和 user/assistant 交替，
+  不成立就退回「报错让人处理」。详见 [src/compress.py](src/compress.py)。
 - **系统提示词保持极简**：Pi 的全部提示词不到 1000 tokens。实测提示词越长，
   模型越容易忽略关键约束，所以只保留 5 条核心工作原则。
 - **不做框架抽象**：只依赖 `anthropic` SDK + 标准库，不引 LangChain，不做 MCP。
@@ -471,7 +477,8 @@ python -m unittest tests.test_live -v
 - `bash` 白名单是**第一道防线**，不是强隔离。`python script.py` 能执行任意逻辑
   （脚本是 Agent 自己写的），`git`、`npm` 同样如此。
   真正的隔离要靠 Docker 或系统级沙箱。
-- 单次 bash 输出上限 20000 字符，超出截断；上下文超过 600000 字符直接报错。
+- 单次 bash 输出上限 20000 字符，超出截断；上下文超过 600000 字符会先尝试压缩，
+  压不动（比如一条消息就超限）还是直接报错。
 - 部分兼容网关不支持 `stream` 参数（返回 400），这时会自动退回一次性调用：
   功能不受影响，但终端上要等整轮生成完才一次性显示。
 

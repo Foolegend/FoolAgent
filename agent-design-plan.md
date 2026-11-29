@@ -339,27 +339,38 @@ python mini_agent.py "写一个脚本统计当前目录所有 py 文件的行数
 
 `--network=none` 断网，防止它偷偷 curl 外网。
 
-### 3. 为什么不做上下文压缩
+### 3. 上下文压缩：不做摘要，只丢过期的东西
 
-Pi 的做法是**不压缩，直接报错让你处理**。原因：自动摘要会丢信息，而丢的信息往往是你最需要的（比如某个函数签名）。
+Pi 的做法是**不压缩，直接报错让你处理**。这个判断有一半是对的：它反对的是
+**自动摘要**——调模型把上下文总结一遍，会丢信息、会幻觉、还多一次 API 调用，
+而丢的信息往往正是最需要的（比如某个函数签名）。
 
-如果你需要长任务，加一个简单的滑动窗口：
+但完全不压缩也不行：单次 bash 输出上限 20000 字符，十几步工具调用就能顶到
+600k 上限，任务直接中断。
 
-```python
-def trim_messages(messages, max_chars=100000):
-    """保留 system + 最近 N 轮，丢弃中间的 tool_result 细节。"""
-    total = sum(len(json.dumps(m, ensure_ascii=False)) for m in messages)
-    while total > max_chars and len(messages) > 4:
-        # 从第 2 条开始删（保留第一条 user 和最后两条）
-        removed = messages.pop(1)
-        total -= len(json.dumps(removed, ensure_ascii=False))
-        # 插一条占位符
-        messages.insert(1, {
-            "role": "user",
-            "content": "（中间步骤已省略）"
-        })
-    return messages
-```
+所以实际做的是「**瘦身 + 成对丢弃**」，一步摘要都不做（见 `src/compress.py`）：
+
+| 步骤 | 做什么 | 为什么 |
+|------|--------|--------|
+| L1 | 把**旧**的工具输出换成「（已省略，原 N 字符）」+ 开头 200 字符 | 工具输出是最占地方又最不值钱的；模型自己的推理（text/thinking 块）一个字不动 |
+| L1b | 还不够，最近几轮也瘦身（只留一句说明） | 比中断任务强 |
+| L2 | 还不够，从最旧开始**成对**丢掉整轮 | 成对丢，`tool_use` / `tool_result` 的配对关系才不会断 |
+
+**顺序很关键**：先瘦身再丢轮次。反过来做就蠢了——先丢旧的，正好把刚瘦身的
+那部分丢掉，却把体积最大的受保护轮次原样留下。
+
+三条硬约束，压缩完必须仍然成立（`compress.check_invariants()` 逐条检查，
+不成立就退回「报错让人处理」的老路）：
+
+1. 每个 `tool_use` 块都要有配对的 `tool_result`（就在下一条 user 消息里）
+2. 每个 `tool_result` 都要有对应的 `tool_use`
+3. user / assistant 必须交替，第一条必须是 user
+
+> 顺带一提：本文档原来给的那段 `trim_messages` 示例其实有两个 bug——
+> 占位符插在 index 1，下一轮 `pop(1)` 弹出来的就是它自己，`total` 计数器
+> 和真实列表脱节（函数以为压到 94 字符就退出，实际还剩 1870）；
+> 而且把助手消息换成了 `{"role": "user"}`，破坏 user/assistant 交替。
+> 真要写压缩，坑在**配对关系**上，不在计数上。
 
 ### 4. 为什么 System Prompt 这么短
 
@@ -406,7 +417,7 @@ Agent：
 |---|---|---|---|
 | P0 | 流式输出（看到模型在想什么） | 低，改 `messages.stream()` | ✅ 已做：SDK 走 `create(stream=True)`，内置兼容客户端自己解析 SSE，服务端不支持时自动退回一次性调用 |
 | P0 | 交互式 REPL（多轮对话） | 低，外面套个 while | ✅ 已做：`src/mini_agent.py` 直接进入多轮模式，`/clear`、`/exit` |
-| P1 | 上下文压缩 | 中，见上面 `trim_messages` | ❌ 不做：超阈值直接报错让人手动处理 |
+| P1 | 上下文压缩 | 中，见上面 `trim_messages` | ✅ 已做（但**不做自动摘要**）：`src/compress.py`，先瘦身旧工具输出、再成对丢弃旧轮次；压缩后校验 tool_use/tool_result 配对与角色交替，不成立就退回报错 |
 | P1 | 工具调用确认（写操作前问你） | 低，在 `TOOL_IMPL` 分发前插钩子 | ✅ 已做：`run_agent(on_confirm=...)`，终端逐次询问、网页弹确认卡片；`/yes` 可切自动允许 |
 | P2 | 子 Agent（并行任务） | 高，需要进程管理 | ❌ 未做 |
 | P2 | 持久化记忆（跨会话） | 中，写个 `memory.json` | ✅ 已做：`src/memory.py`，记忆落 `.fool/memory.json`，内容每次调模型时拼进 system prompt；agent 用 `bash` 调 `memory.py add` 写入，不加工具 |

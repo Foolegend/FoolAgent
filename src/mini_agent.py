@@ -37,6 +37,12 @@ except ImportError:  # 同上
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import memory
 
+try:
+    import compress
+except ImportError:  # 同上
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import compress
+
 
 # ─────────────────────────────────────────────
 # 配置
@@ -1137,12 +1143,25 @@ def run_agent(
         emit({"type": "step", "step": step + 1})
         printed["text"] = False
 
-        # 上下文不做压缩：超阈值直接报错，让人手动处理
+        # 上下文超限就压缩：先瘦身旧工具输出，不够再成对丢弃旧轮次。
+        # 不做模型摘要——那会丢信息还多一次 API 调用（见 compress.py 的说明）。
         if _estimate_chars(messages) > MAX_CONTEXT_CHARS:
-            return fail(
-                f"上下文超过 {MAX_CONTEXT_CHARS} 字符上限，本项目不做自动摘要，"
-                "请手动拆分任务，或输入 /clear 清空会话。",
-            )
+            compressed = compress.compress_messages(messages, MAX_CONTEXT_CHARS)
+            problems = compress.check_invariants(compressed)
+            if problems:
+                # 压坏了就别压了，让报错逻辑接管（原来的路：让人手动处理）
+                return fail(
+                    f"上下文超过 {MAX_CONTEXT_CHARS} 字符上限，压缩后消息结构异常："
+                    f"{problems[0]}。请手动拆分任务，或输入 /clear 清空会话。",
+                )
+            messages[:] = compressed
+            if verbose:
+                print(f"  （上下文已压缩到 {_estimate_chars(messages)} 字符）")
+            if _estimate_chars(messages) > MAX_CONTEXT_CHARS:
+                return fail(
+                    f"上下文超过 {MAX_CONTEXT_CHARS} 字符上限，压缩后仍然超限。"
+                    "请手动拆分任务，或输入 /clear 清空会话。",
+                )
 
         # 1. 调模型
         try:
