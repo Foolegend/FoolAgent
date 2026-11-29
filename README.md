@@ -134,6 +134,10 @@ pip install -r requirements.txt
   说明文件：.fool/skills/fibonacci-bignum/SKILL.md
   可以直接跑的脚本：.fool/skills/fibonacci-bignum/scripts/fibonacci.py
   参考资料：.fool/skills/fibonacci-bignum/references/bignum-add.md
+- qiangpiao-12306：查询 12306 火车票余票、站点编码，并在有余票时自动抢票下单……
+  说明文件：.fool/skills/qiangpiao-12306/SKILL.md
+  可以直接跑的脚本：.fool/skills/qiangpiao-12306/scripts/qiangpiao.py
+  参考资料：.fool/skills/qiangpiao-12306/references/api-notes.md
 需要某个技能时，先 read 它的说明文件，再按说明用 bash 调它的脚本；不要自己另写一份。
 ```
 
@@ -141,6 +145,13 @@ pip install -r requirements.txt
 照旧用 `bash` 调。这正是文档里说的「能力扩展靠 bash 调 CLI，而不是不断加工具」。
 
 放了新技能包不用重启，下次提问就能用上。
+
+现在有两个技能包：
+
+| 技能 | 干什么 | 依赖 |
+|------|--------|------|
+| [`fibonacci-bignum`](./.fool/skills/fibonacci-bignum/SKILL.md) | 大整数斐波那契（原 Java 实现的唯一存活形态） | 纯标准库 |
+| [`qiangpiao-12306`](./.fool/skills/qiangpiao-12306/SKILL.md) | 12306 余票查询 / 抢票 | 查询纯标准库；抢票需 selenium |
 
 ## 操作确认
 
@@ -164,6 +175,24 @@ pip install -r requirements.txt
 python src/web_server.py                    # 默认每次都问
 python src/web_server.py --no-confirm       # 不问，直接执行
 ```
+
+## 会话持久化
+
+网页版每轮对话结束后，历史会写进 `.fool/sessions/<session_id>.json`。
+**重启服务后，浏览器 `localStorage` 里那个 `session_id` 还能接上之前的对话**，
+不用重新解释一遍上下文。
+
+```json
+{"version": 1, "updated": "2026-11-29T22:00:00", "history": [...]}
+```
+
+几点：
+
+- 会话 id 来自浏览器，是**不可信输入**——只允许 `[A-Za-z0-9_-]`，其它一律换成新 id，
+  杜绝 `../` 之类的路径穿越。
+- 写入用「临时文件 + `os.replace`」，断电也不会留下半个 JSON。
+- 读不出来（文件坏了、被删了、超了 8MB 上限）就当新会话，不会让对话崩掉。
+- `.fool/sessions/` 已加进 `.gitignore`，对话记录不入库。
 
 ## 浏览器对话框
 
@@ -299,6 +328,7 @@ docker run --rm -it \
 ```
 src/mini_agent.py       Agent 核心：四个原子工具 + 沙箱 + Agent Loop + 流式输出 + 操作确认
 src/skills.py           技能发现：扫描 .fool/skills/，生成给模型看的索引
+src/sessions.py         会话持久化：对话历史落盘，重启后接得上
 src/web_server.py       浏览器对话框后端：标准库 HTTP + SSE 进度流 + 确认往返
 web/
   index.html            对话框页面
@@ -313,13 +343,17 @@ tests/
   test_stream.py        流式输出：SSE 解析、增量拼装、事件契约
   test_skills.py        技能发现：frontmatter 解析、索引、拼进 system prompt
   test_confirm.py       操作确认：核心逻辑、终端提示、网页确认往返
+  test_sessions.py      会话持久化：落盘、重启续接、坏数据不炸
+  test_qiangpiao_skill.py  12306 技能：站名解析、席位归一化、离线解析
   test_web.py           on_event 事件契约 + HTTP/SSE 接口
   test_webapp.py        前端渲染（node + 最小 DOM，缺 node 时跳过）
   test_markdown.py      Markdown 渲染器测试（调用 node，缺 node 时跳过）
   test_config.py        .env 解析与客户端构造
   test_live.py          真实 API 集成测试（需要凭据，默认跳过）
   webapp_harness.js     给 web/app.js 套的最小 DOM（配合 test_webapp.py）
-.fool/skills/fibonacci-bignum/  技能包：大整数斐波那契（原 Java 实现的唯一存活形态，见文末）
+.fool/skills/
+  fibonacci-bignum/     技能包：大整数斐波那契（原 Java 实现的唯一存活形态，见文末）
+  qiangpiao-12306/      技能包：12306 余票查询 / 抢票
 ```
 
 实现严格对照 [`agent-design-plan.md`](./agent-design-plan.md) 的代码骨架：
