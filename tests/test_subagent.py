@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT / "src"))
 import confirm  # noqa: E402
 import mini_agent  # noqa: E402
 
-SPAWN = ROOT / ".fool" / "agent" / "sub-agent" / "scripts" / "spawn.py"
+SPAWN = ROOT / ".fool" / "agents" / "sub-agent" / "scripts" / "spawn.py"
 
 
 def _load_spawn():

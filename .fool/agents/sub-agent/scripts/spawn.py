@@ -4,7 +4,7 @@
 
 父 agent 用 bash 调它，把一个自成一体的子任务交出去：
 
-    python .fool/agent/sub-agent/scripts/spawn.py "调研一下 src/ 的结构并总结"
+    python .fool/agents/sub-agent/scripts/spawn.py "调研一下 src/ 的结构并总结"
 
 子 agent 有**自己的**上下文（独立的 messages），父 agent 只收到它最后的
 总结——中间那堆读文件、跑命令的过程留在子进程里，父的上下文保持干净。
@@ -26,7 +26,7 @@ import os
 import sys
 from pathlib import Path
 
-# 脚本在 .fool/agent/sub-agent/scripts/ 下，仓库根目录要往上数三层
+# 脚本在 .fool/agents/sub-agent/scripts/ 下，仓库根目录要往上数三层
 # （sub-agent → agent → .fool → 仓库根）
 _SKILL_ROOT = Path(__file__).resolve().parent.parent
 _REPO_ROOT = _SKILL_ROOT.parent.parent.parent

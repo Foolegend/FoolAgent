@@ -419,7 +419,7 @@ Agent：
 | P0 | 交互式 REPL（多轮对话） | 低，外面套个 while | ✅ 已做：`src/mini_agent.py` 直接进入多轮模式，`/clear`、`/exit` |
 | P1 | 上下文压缩 | 中，见上面 `trim_messages` | ✅ 已做（但**不做自动摘要**）：`src/compress.py`，先瘦身旧工具输出、再成对丢弃旧轮次；压缩后校验 tool_use/tool_result 配对与角色交替，不成立就退回报错 |
 | P1 | 工具调用确认（写操作前问你） | 低，在 `TOOL_IMPL` 分发前插钩子 | ✅ 已做：`run_agent(on_confirm=...)`，终端逐次询问、网页弹确认卡片；`/yes` 可切自动允许 |
-| P2 | 子 Agent（并行任务） | 高，需要进程管理 | ✅ 已做：`.fool/agent/sub-agent/`，父 agent 用 bash 派活，子 agent 在独立进程里跑全新上下文；父子之间一条本地确认通道（`src/confirm.py`），子 agent 的写/执行照样逐次问用户 |
+| P2 | 子 Agent（并行任务） | 高，需要进程管理 | ✅ 已做：`.fool/agents/sub-agent/`，父 agent 用 bash 派活，子 agent 在独立进程里跑全新上下文；父子之间一条本地确认通道（`src/confirm.py`），子 agent 的写/执行照样逐次问用户 |
 | P2 | 持久化记忆（跨会话） | 中，写个 `memory.json` | ✅ 已做：`src/memory.py`，记忆落 `.fool/memory.json`，内容每次调模型时拼进 system prompt；agent 用 `bash` 调 `memory.py add` 写入，不加工具 |
 
 需要我帮你加流式输出和交互式 REPL 吗？加了之后就能像 Claude Code 那样连续对话了。

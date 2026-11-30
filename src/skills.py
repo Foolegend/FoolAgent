@@ -25,14 +25,14 @@ from pathlib import Path
 SKILLS_DIR = Path(".fool") / "skills"
 # agent 自身的能力所在目录——和 skills 平级，但性质不同：
 #   skills/ 里是"能帮用户干的事"（查火车票、算斐波那契）
-#   agent/  里是"agent 自己的能力"（派子 agent 出去干活）
-AGENT_DIR = Path(".fool") / "agent"
+#   agents/ 里是"agent 自己的能力"（派子 agent 出去干活），可以放多个
+AGENT_DIR = Path(".fool") / "agents"
 # 技能说明文件
 SKILL_FILE = "SKILL.md"
 
 # 索引里两类能力的标题
 SKILL_TITLE = "可用技能（从工作区的技能包里发现的）"
-AGENT_TITLE = "agent 自身的能力（从 .fool/agent/ 下发现的）"
+AGENT_TITLE = "agent 自身的能力（从 .fool/agents/ 下发现的）"
 
 _FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*(?:\n|\Z)", re.DOTALL)
 
@@ -126,7 +126,7 @@ def find_skills(base=None, skills_dir=None, agent_dir=None) -> list:
 
     两个来源：
       .fool/skills/  领域技能——能帮用户干的事
-      .fool/agent/   agent 自身的能力——派子 agent 出去干活
+      .fool/agents/  agent 自身的能力——派子 agent 出去干活（可以放多个）
 
     没有这些目录、或目录是空的，都返回空列表——这是正常情况，不是错误。
     """
