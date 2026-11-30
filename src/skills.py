@@ -23,16 +23,11 @@ from pathlib import Path
 
 # 领域技能包所在目录（相对工作区根目录）
 SKILLS_DIR = Path(".fool") / "skills"
-# agent 自身的能力所在目录——和 skills 平级，但性质不同：
-#   skills/ 里是"能帮用户干的事"（查火车票、算斐波那契）
-#   agents/ 里是"agent 自己的能力"（派子 agent 出去干活），可以放多个
-AGENT_DIR = Path(".fool") / "agents"
 # 技能说明文件
 SKILL_FILE = "SKILL.md"
 
-# 索引里两类能力的标题
+# 索引里技能那一组的标题
 SKILL_TITLE = "可用技能（从工作区的技能包里发现的）"
-AGENT_TITLE = "agent 自身的能力（从 .fool/agents/ 下发现的）"
 
 _FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*(?:\n|\Z)", re.DOTALL)
 
@@ -46,22 +41,32 @@ class Skill:
     manifest: str = ""        # SKILL.md 的相对路径
     scripts: list = field(default_factory=list)
     references: list = field(default_factory=list)
-    kind: str = "skill"       # skill（领域能力）还是 agent（agent 自身能力）
 
 
-def _parse_frontmatter(text: str) -> dict:
-    """解析 SKILL.md 头部的 frontmatter。
+def split_frontmatter(text: str):
+    """拆出 frontmatter 和正文。返回 (字段字典, 正文)。
 
-    只认 name 和 description 两个键（不引 yaml 依赖）：
-    值可以跨行续写，缩进的部分接在上一行后面。
+    没有 frontmatter 时，整个文本算正文。
     """
     match = _FRONTMATTER_RE.match(text)
     if not match:
-        return {}
+        return {}, text
+    return _parse_fields(match.group(1)), text[match.end():]
 
+
+def parse_frontmatter(text: str) -> dict:
+    """解析头部 frontmatter 的字段（不引 yaml 依赖）。
+
+    值可以跨行续写，缩进的部分接在上一行后面。
+    """
+    return split_frontmatter(text)[0]
+
+
+def _parse_fields(block: str) -> dict:
+    """解析 frontmatter 里的字段。"""
     values: dict = {}
     key = None
-    for line in match.group(1).splitlines():
+    for line in block.splitlines():
         if not line.strip():
             continue
         if line[:1] in (" ", "\t"):  # 续行
@@ -121,23 +126,46 @@ def _scan_dir(root: Path, directory: Path, kind: str) -> list:
     return skills
 
 
-def find_skills(base=None, skills_dir=None, agent_dir=None) -> list:
+def find_skills(base=None, skills_dir=None) -> list:
     """扫描技能目录，返回技能列表。
 
-    两个来源：
-      .fool/skills/  领域技能——能帮用户干的事
-      .fool/agents/  agent 自身的能力——派子 agent 出去干活（可以放多个）
+    .fool/skills/ 里是**领域技能**——能帮用户干的事（查火车票、算斐波那契）。
+    agent 自身的定义在 .fool/agents/，那是另一回事，见 agents.py。
 
-    没有这些目录、或目录是空的，都返回空列表——这是正常情况，不是错误。
+    没有技能目录、或目录是空的，都返回空列表——这是正常情况，不是错误。
     """
     root = Path(base) if base is not None else Path.cwd()
-    skills = _scan_dir(
-        root, root / (skills_dir if skills_dir is not None else SKILLS_DIR), "skill"
-    )
-    skills += _scan_dir(
-        root, root / (agent_dir if agent_dir is not None else AGENT_DIR), "agent"
-    )
+    directory = root / (skills_dir if skills_dir is not None else SKILLS_DIR)
+    return _scan_dir(root, directory)
+
+
+def _scan_dir(root: Path, directory: Path) -> list:
+    """扫一个目录下的技能包。"""
+    if not directory.is_dir():
+        return []
+
+    skills = []
+    for entry in sorted(directory.iterdir()):
+        manifest = entry / SKILL_FILE
+        if not entry.is_dir() or not manifest.is_file():
+            continue
+        try:
+            text = manifest.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        values = _parse_fields_of(text)
+        skills.append(Skill(
+            name=values.get("name") or entry.name,
+            description=values.get("description") or "",
+            manifest=_relative(manifest, root),
+            scripts=_list_files(entry / "scripts", root),
+            references=_list_files(entry / "references", root),
+        ))
     return skills
+
+
+def _parse_fields_of(text: str) -> dict:
+    return split_frontmatter(text)[0]
 
 
 def format_index(skills) -> str:
@@ -149,22 +177,14 @@ def format_index(skills) -> str:
     if not skills:
         return ""
 
-    lines = []
-    for kind, title in (("skill", SKILL_TITLE), ("agent", AGENT_TITLE)):
-        group = [skill for skill in skills if skill.kind == kind]
-        if not group:
-            continue
-        lines.append(title)
-        for skill in group:
-            lines.append(f"- {skill.name}：{skill.description}")
-            lines.append(f"  说明文件：{skill.manifest}")
-            if skill.scripts:
-                lines.append(f"  可以直接跑的脚本：{'、'.join(skill.scripts)}")
-            if skill.references:
-                lines.append(f"  参考资料：{'、'.join(skill.references)}")
-        lines.append("")
-    if lines:
-        lines.pop()  # 去掉末尾空行
+    lines = [SKILL_TITLE]
+    for skill in skills:
+        lines.append(f"- {skill.name}：{skill.description}")
+        lines.append(f"  说明文件：{skill.manifest}")
+        if skill.scripts:
+            lines.append(f"  可以直接跑的脚本：{'、'.join(skill.scripts)}")
+        if skill.references:
+            lines.append(f"  参考资料：{'、'.join(skill.references)}")
     lines.append(
         "需要某个技能时，先 read 它的说明文件，再按说明用 bash 调它的脚本；"
         "不要自己另写一份。"
@@ -172,6 +192,6 @@ def format_index(skills) -> str:
     return "\n".join(lines)
 
 
-def index_for(base=None, skills_dir=None, agent_dir=None) -> str:
+def index_for(base=None, skills_dir=None) -> str:
     """一步到位：扫描 + 拼索引。没有技能时返回空字符串。"""
-    return format_index(find_skills(base, skills_dir, agent_dir))
+    return format_index(find_skills(base, skills_dir))

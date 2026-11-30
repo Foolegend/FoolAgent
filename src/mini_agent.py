@@ -49,6 +49,12 @@ except ImportError:  # 同上
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import confirm
 
+try:
+    import agents
+except ImportError:  # 同上
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import agents
+
 
 # ─────────────────────────────────────────────
 # 配置
@@ -985,9 +991,13 @@ TOOL_IMPL = {
 
 AGENT_NAME = "拙愚智能"
 
-SYSTEM_PROMPT = f"""你叫「{AGENT_NAME}」，是一个运行在终端里的编程助手。
+# 默认身份：没有指定 agent 定义时用这个
+_DEFAULT_IDENTITY = f"""你叫「{AGENT_NAME}」，是一个运行在终端里的编程助手。
 
-你有四个工具：read、write、edit、bash。所有复杂任务都基于这四个原语完成。
+你有四个工具：read、write、edit、bash。所有复杂任务都基于这四个原语完成。"""
+
+# 工作原则 + 回复风格。不管是默认身份还是派出去的 agent，都遵守这套
+_PRINCIPLES = """
 
 工作原则：
 1. 先读后改。修改任何文件前，必须先用 read 确认当前内容。
@@ -998,36 +1008,64 @@ SYSTEM_PROMPT = f"""你叫「{AGENT_NAME}」，是一个运行在终端里的编
 
 回复风格：简洁。不要复述文件内容，直接说做了什么、下一步做什么。"""
 
+SYSTEM_PROMPT = _DEFAULT_IDENTITY + _PRINCIPLES
+
+ALL_TOOL_NAMES = ("read", "write", "edit", "bash")
+
+
+def _tool_block(tool_names) -> str:
+    """说清楚这个 agent 有哪些工具可用。"""
+    names = list(tool_names or ALL_TOOL_NAMES)
+    if names == list(ALL_TOOL_NAMES):
+        # 默认情况保持原文不变
+        return "你有四个工具：read、write、edit、bash。所有复杂任务都基于这四个原语完成。"
+    if not names:
+        return "你没有可用的工具，只能看和说，不能动手。"
+    return (
+        f"你只能使用这些工具：{'、'.join(names)}。"
+        "所有复杂任务都基于这些原语完成，其它工具不可用。"
+    )
+
 
 # 有副作用的工具：执行前先问过用户（read 是只读的，不用问）
 CONFIRM_TOOLS = {"write", "edit", "bash"}
 
 
-def build_system_prompt(workspace=None) -> str:
-    """system prompt = 基础原则 + 跨会话记忆 + （发现技能时）技能索引。
+def build_system_prompt(workspace=None, persona=None, tool_names=None) -> str:
+    """system prompt = 身份 + 跨会话记忆 + agent 索引 + 技能索引 + 工作原则。
 
-    两块上下文每次调用时现取：记了新东西、放了新技能包，下次提问就生效。
+    persona 给了就用它当身份（派出去的 agent 有自己的人格），
+    否则用默认身份。上下文每次调用时现取：记了新东西、放了新技能包，
+    下次提问就生效。
     """
     base = Path(workspace) if workspace is not None else WORKSPACE
 
     blocks = []
-    # 记忆放前面：它说的是"你是谁、用户要什么"，比技能索引更贴近对话
+    # 记忆放前面：它说的是"你是谁、用户要什么"，比索引更贴近对话
     # 脚本不在工作区里（比如跑在临时目录），就别教模型怎么调它
     cli = "src/memory.py" if (base / "src" / "memory.py").is_file() else None
     memory_block = memory.prompt_block(base, cli=cli)
     if memory_block:
         blocks.append(memory_block)
+
+    # agent 定义：能派出去独立干活的那些
+    runner = "python src/agent_runner.py" if (base / "src" / "agent_runner.py").is_file() else ""
+    agents_block = agents.index_for(base, runner=runner)
+    if agents_block:
+        blocks.append(agents_block)
+
     skills_block = skills.index_for(base)
     if skills_block:
         blocks.append(skills_block)
 
+    if persona:
+        head = f"{persona}\n\n{_tool_block(tool_names)}"
+    else:
+        head = _DEFAULT_IDENTITY
+
     if not blocks:
-        return SYSTEM_PROMPT
-    extra = "\n\n".join(blocks)
-    marker = "\n\n工作原则："
-    if marker in SYSTEM_PROMPT:
-        return SYSTEM_PROMPT.replace(marker, f"\n\n{extra}{marker}", 1)
-    return f"{SYSTEM_PROMPT}\n\n{extra}"
+        return head + _PRINCIPLES
+    return head + "\n\n" + "\n\n".join(blocks) + _PRINCIPLES
 
 
 # ─────────────────────────────────────────────
@@ -1098,6 +1136,7 @@ def run_agent(
     on_event=None,
     on_text=None,
     on_confirm=None,
+    agent=None,
 ) -> str:
     """跑完整个 agent loop，返回模型最后一段文本。
 
@@ -1109,6 +1148,8 @@ def run_agent(
     on_confirm 传入回调时，写文件 / 改文件 / 执行命令之前会先问一遍
     （回调签名 on_confirm(name, args) -> bool）。返回 False 就不执行，
     把"用户拒绝"当成工具结果回给模型，让它换个思路而不是重试。
+    agent 传入一个 AgentSpec（见 agents.py）时，这个 agent 就有自己的人格
+    （系统提示词）、自己的工具白名单、可以有自己的模型。
     on_event 传入回调时，循环会把结构化进度事件交给它（供 Web 前端实时展示）：
         {"type": "step", "step": 1}
         {"type": "text_delta", "text": "..."}     # 流式模式下逐段到达
@@ -1124,6 +1165,18 @@ def run_agent(
         client = _build_client()  # 真实访问：配置从 .env / 环境变量读
     messages = history if history is not None else []
     messages.append({"role": "user", "content": _clean_input(user_input)})
+
+    # agent 定义决定人格、工具白名单、模型；没给就是默认的那个 agent
+    if agent is not None:
+        allowed_tools = set(agent.allowed_tools(ALL_TOOL_NAMES))
+        api_tools = [tool for tool in TOOLS if tool["name"] in allowed_tools]
+        persona = agent.prompt
+        model = agent.model or MODEL
+    else:
+        allowed_tools = set(ALL_TOOL_NAMES)
+        api_tools = TOOLS
+        persona = None
+        model = MODEL
 
     def emit(event):
         """把进度推给调用方。回调异常直接向上抛：Web 端靠它感知浏览器断开。"""
@@ -1183,10 +1236,12 @@ def run_agent(
             response = _request_model(
                 client,
                 on_delta=handle_delta,
-                model=MODEL,
+                model=model,
                 max_tokens=MAX_TOKENS,
-                system=build_system_prompt(),
-                tools=TOOLS,
+                system=build_system_prompt(
+                    persona=persona, tool_names=allowed_tools,
+                ),
+                tools=api_tools or None,
                 messages=list(messages),
             )
         except Exception as e:
@@ -1271,6 +1326,12 @@ def run_agent(
                     emit({"type": "tool_denied", "id": block_id, "name": name})
                 elif name not in TOOL_IMPL:
                     result = f"错误：未知工具 {name}"
+                elif name not in allowed_tools:
+                    # 白名单外的工具：就算模型硬要调，也不给
+                    result = (
+                        f"错误：工具 {name} 不在允许范围内。"
+                        f"你能用的工具：{'、'.join(sorted(allowed_tools)) or '（没有）'}"
+                    )
                 else:
                     try:
                         result = TOOL_IMPL[name](**args)

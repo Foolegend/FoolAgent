@@ -40,22 +40,22 @@ SKILL_MD_NO_FRONTMATTER = """# 没有 frontmatter 的技能
 
 class FrontmatterTest(unittest.TestCase):
     def test_parses_name_and_description(self) -> None:
-        values = skills._parse_frontmatter(SKILL_MD)
+        values = skills.parse_frontmatter(SKILL_MD)
         self.assertEqual(values["name"], "demo-skill")
         self.assertEqual(values["description"], "一个演示技能，用来算两数之和。")
 
     def test_joins_multiline_description(self) -> None:
-        values = skills._parse_frontmatter(SKILL_MD_MULTILINE)
+        values = skills.parse_frontmatter(SKILL_MD_MULTILINE)
         self.assertEqual(values["name"], "long-one")
         self.assertIn("第一行说明", values["description"])
         self.assertIn("第二行接上", values["description"])
 
     def test_missing_frontmatter_returns_empty(self) -> None:
-        self.assertEqual(skills._parse_frontmatter(SKILL_MD_NO_FRONTMATTER), {})
+        self.assertEqual(skills.parse_frontmatter(SKILL_MD_NO_FRONTMATTER), {})
 
     def test_strips_quotes(self) -> None:
         text = '---\nname: "quoted"\ndescription: \'single\'\n---\n'
-        values = skills._parse_frontmatter(text)
+        values = skills.parse_frontmatter(text)
         self.assertEqual(values["name"], "quoted")
         self.assertEqual(values["description"], "single")
 

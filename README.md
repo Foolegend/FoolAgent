@@ -114,18 +114,42 @@ pip install -r requirements.txt
 
 工作目录 = 当前目录，所有文件操作和命令都被限制在该目录内。
 
-## 子 Agent
+## Agent 定义：`.fool/agents/`
 
-把一个自成一体的子任务交给一个**全新上下文**的 agent 去跑，父 agent 只收到它的总结——
-中间那堆读文件、跑命令的过程留在子进程里，父的上下文保持干净。
+一个 agent 定义是一个目录，正文是**它的人格**，frontmatter 是它的能力边界：
 
-```bash
-python .fool/agents/sub-agent/scripts/spawn.py "调研一下 src/ 的结构，告诉我有哪些模块、分别管什么"
+```
+.fool/agents/<名字>/
+  AGENT.md            # name / description / tools / model + 正文（系统提示词）
 ```
 
-它住在 `.fool/agents/sub-agent/`，和 `.fool/skills/` 平级——因为它不是领域技能，
-是 **agent 自身的能力**（`skills/` 里是"能帮用户干的事"，`agent/` 里是"agent 自己的本事"）。
-父 agent 照样通过 `bash` 调它，所以**工具数量不变**，还是 read/write/edit/bash 四个。
+```markdown
+---
+name: sub-agent
+description: 被派出去干活的独立 worker——拿到一个自成一体的子任务，在干净的上下文里完成
+tools: read, write, edit, bash
+model:                 # 留空 = 继承父 agent 的模型
+---
+
+你是一个被派出去的独立 agent。
+……
+```
+
+`tools` 是**白名单**：不在名单里的工具，模型连 API 都看不到，硬要调也会被拒。
+`model` 可以给这个 agent 单独指定模型。
+
+### 派活
+
+```bash
+python src/agent_runner.py sub-agent "调研一下 src/ 的结构，告诉我有哪些模块、分别管什么"
+python src/agent_runner.py --list              # 列出所有 agent 定义
+```
+
+派出去的 agent 在**独立进程**里跑，上下文是空的——父 agent 只收到它的结论，
+中间那堆读文件、跑命令的过程不会污染父的上下文。
+
+父 agent 自己也是通过 `bash` 调这个命令，所以**工具数量不变**，
+还是 read/write/edit/bash 四个。
 
 ### 子 agent 也要问用户
 
@@ -154,6 +178,19 @@ python .fool/agents/sub-agent/scripts/spawn.py "调研一下 src/ 的结构，�
 
 实测：子 agent 想写文件被拒后，换成 `bash` 重定向再试一次，又被拒，
 最后没建出文件，而是把「我想做什么、为什么需要」汇报回父 agent。
+
+### 和 skill 有什么区别
+
+| 维度 | Skill（`.fool/skills/`） | Agent（`.fool/agents/`） |
+|---|---|---|
+| 本体 | 文档 + 可执行的 CLI | 一个执行者 |
+| 工具 | 借用调用者的 | **自己的白名单** |
+| 提示词 | 使用说明（教调用者怎么用） | **系统提示词**（定义它是谁） |
+| 模型 | 跟调用者一样 | 可以指定 |
+| 怎么用 | 调用者决定何时用 | 派出去独立跑一个循环 |
+
+skill 是给 agent 的"更顺手的工具"，agent 是"另一个执行者"。
+两者都要靠 `bash` 调，工具数量始终是 4 个。
 
 ## 长期记忆：跨会话
 
@@ -198,23 +235,20 @@ python src/memory.py clear --yes
 - 最多 200 条，每条 500 字，超了丢最旧的。
 - 写入用「临时文件 + `os.replace`」原子操作；文件坏了就当没有记忆，不会让对话崩掉。
 
-## 技能：`.fool/skills/` 和 `.fool/agents/`
+## 技能：`.fool/skills/`
 
-能力包就是一个目录，里面有 `SKILL.md`（说明）和可选的 `scripts/`、`references/`：
+技能包就是一个目录，里面有 `SKILL.md`（说明）和可选的 `scripts/`、`references/`：
 
 ```
-.fool/skills/<名字>/      领域技能：能帮用户干的事
+.fool/skills/<名字>/
   SKILL.md            # 头部 frontmatter 写 name / description
   scripts/...         # 可以直接跑的脚本
   references/...      # 参考资料
-
-.fool/agents/<名字>/       agent 自身的能力：agent 自己的本事
-  SKILL.md
-  scripts/...
 ```
 
-两类目录都会被扫进 system prompt 的索引，但**分成两组显示**——
-一个是"能帮用户干的事"，一个是"agent 自己的能力"，混在一起模型容易分不清：
+技能包和 agent 定义（`.fool/agents/`，见上一节）是**两回事**：
+技能是"能帮用户干的事"，agent 定义是"另一个执行者"。
+两者都会进 system prompt 的索引，但分开显示，模型不会混：
 
 ```
 可用技能（从工作区的技能包里发现的）：
@@ -224,25 +258,21 @@ python src/memory.py clear --yes
 - qiangpiao-12306：查询 12306 火车票余票、站点编码，并在有余票时自动抢票下单……
   说明文件：.fool/skills/qiangpiao-12306/SKILL.md
 
-agent 自身的能力（从 .fool/agents/ 下发现的）：
-- sub-agent：把一个自成一体的子任务交给一个全新上下文的 agent 去完成……
-  说明文件：.fool/agents/sub-agent/SKILL.md
-  可以直接跑的脚本：.fool/agents/sub-agent/scripts/spawn.py
 需要某个技能时，先 read 它的说明文件，再按说明用 bash 调它的脚本；不要自己另写一份。
 ```
 
-**工具数量没有变**，还是 read / write / edit / bash 四个——模型要跑能力脚本，
+**工具数量没有变**，还是 read / write / edit / bash 四个——模型要跑技能脚本，
 照旧用 `bash` 调。这正是文档里说的「能力扩展靠 bash 调 CLI，而不是不断加工具」。
 
-放了新能力包不用重启，下次提问就能用上。
+放了新技能包不用重启，下次提问就能用上。
 
-现在有三个能力包：
+现在有这些：
 
 | 能力 | 住在哪 | 干什么 | 依赖 |
 |------|--------|--------|------|
 | [`fibonacci-bignum`](./.fool/skills/fibonacci-bignum/SKILL.md) | `skills/` | 大整数斐波那契（原 Java 实现的唯一存活形态） | 纯标准库 |
 | [`qiangpiao-12306`](./.fool/skills/qiangpiao-12306/SKILL.md) | `skills/` | 12306 余票查询 / 抢票 | 查询纯标准库；抢票需 selenium |
-| [`sub-agent`](./.fool/agents/sub-agent/SKILL.md) | `agent/` | 派子 agent 出去跑独立上下文的子任务 | 纯标准库 |
+| [`sub-agent`](./.fool/agents/sub-agent/AGENT.md) | `agents/` | 被派出去干活的独立 worker（人格 + 工具白名单） | 纯标准库 |
 
 ## 操作确认
 
@@ -419,7 +449,9 @@ docker run --rm -it \
 
 ```
 src/mini_agent.py       Agent 核心：四个原子工具 + 沙箱 + Agent Loop + 流式输出 + 操作确认
-src/skills.py           能力发现：扫 .fool/skills/ 和 .fool/agents/，生成给模型看的索引
+src/skills.py           技能发现：扫 .fool/skills/，生成给模型看的索引
+src/agents.py           agent 定义：扫 .fool/agents/，解析人格 + 工具白名单
+src/agent_runner.py      通用启动器：按 agent 定义跑一个独立进程
 src/sessions.py         会话持久化：对话历史落盘，重启后接得上
 src/memory.py           长期记忆：跨会话的偏好与项目约定
 src/compress.py         上下文压缩：瘦身旧工具输出 + 成对丢弃旧轮次
@@ -453,7 +485,7 @@ tests/
   fibonacci-bignum/     领域技能：大整数斐波那契（原 Java 实现的唯一存活形态，见文末）
   qiangpiao-12306/      领域技能：12306 余票查询 / 抢票
 .fool/agents/
-  sub-agent/            agent 自身的能力：子 agent（独立上下文跑子任务）
+  sub-agent/            agent 定义：人格 + 工具白名单（AGENT.md）
 ```
 
 实现严格对照 [`agent-design-plan.md`](./agent-design-plan.md) 的代码骨架：
@@ -472,9 +504,9 @@ schema 和系统提示词全部保持原样。
 | `MODEL`/`BASE_URL`/`AUTH_TOKEN` 从 `.env` 读取 | 原本硬编码 `claude-sonnet-4-5` + 读 `ANTHROPIC_API_KEY`，无法指向兼容网关 |
 | 模型调用改成流式（`create(stream=True)`） | 文档 P0 提到「流式输出」，原示例代码是一次性返回，用户要干等整轮生成完 |
 | 内置标准库客户端自己解析 SSE | 官方 SDK 没装时也要能流式，不能只有装 SDK 才有流式 |
-| 新增 `src/skills.py`：扫描 `.fool/skills/` 和 `.fool/agents/` 生成能力索引 | 文档说「能力扩展靠 bash 调 CLI」，但没说 CLI 从哪来——索引让模型知道有哪些现成技能可用，工具数量不变 |
+| 新增 `src/skills.py`：扫描 `.fool/skills/` 生成技能索引 | 文档说「能力扩展靠 bash 调 CLI」，但没说 CLI 从哪来——索引让模型知道有哪些现成技能可用，工具数量不变 |
 | 新增 `src/memory.py`：跨会话长期记忆 | 文档 P2 的「持久化记忆（跨会话）」；记忆写 `.fool/memory.json`，内容每次调模型时拼进 system prompt，agent 用 `bash` 调 `memory.py add` 写入——依然不加工具 |
-| 新增 `.fool/agents/sub-agent/`（与 skills 平级）：子 agent 走独立进程 | 文档 P2 的「子 Agent」；父子进程之间加一条只监听本机的确认通道（`src/confirm.py`），子 agent 的写文件/执行命令照样逐次问用户 |
+| 新增 `.fool/agents/` + `src/agents.py` + `src/agent_runner.py`：agent 定义与通用启动器 | 文档 P2 的「子 Agent」；agent 定义是数据（人格 + 工具白名单 + 模型），启动器是通用机制，加新 agent 只需加一个 `AGENT.md`；父子进程之间一条只监听本机的确认通道（`src/confirm.py`），子 agent 的写文件/执行命令照样逐次问用户 |
 | 新增 `on_confirm` 钩子 | 文档 P1 的「工具调用确认」；写文件 / 执行命令之前先问，拒绝就不执行 |
 
 另有 4 处是**修 bug**（文档的约束表写了要求，但示例代码没实现或实现错了）：

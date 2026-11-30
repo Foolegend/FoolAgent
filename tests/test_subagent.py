@@ -1,10 +1,7 @@
-"""子 agent 测试：确认通道、权限、深度限制（不联网）。"""
+"""子 agent 测试：agent 定义、工具白名单、确认通道、深度限制（不联网）。"""
 
 from __future__ import annotations
 
-import importlib.util
-import io
-import json
 import os
 import subprocess
 import sys
@@ -16,21 +13,12 @@ from typing import Any, Dict, List
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+import agents  # noqa: E402
+import agent_runner  # noqa: E402
 import confirm  # noqa: E402
 import mini_agent  # noqa: E402
 
-SPAWN = ROOT / ".fool" / "agents" / "sub-agent" / "scripts" / "spawn.py"
-
-
-def _load_spawn():
-    spec = importlib.util.spec_from_file_location("sub_agent_spawn", SPAWN)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-spawn = _load_spawn()
+RUNNER = ROOT / "src" / "agent_runner.py"
 
 
 class FakeResponse:
@@ -60,6 +48,161 @@ def tool_use(name: str, args: Dict[str, Any], call_id: str = "c1") -> Dict[str, 
 
 def text_block(text: str) -> Dict[str, Any]:
     return {"type": "text", "text": text}
+
+
+def worker_spec(tools=None, prompt="你是一个独立干活的 agent。") -> agents.AgentSpec:
+    """造一个 agent 定义（不用读文件）。"""
+    return agents.AgentSpec(
+        name="test-worker",
+        description="测试用",
+        prompt=prompt,
+        tools=tools if tools is not None else ["read", "write", "edit", "bash"],
+    )
+
+
+class AgentSpecTest(unittest.TestCase):
+    """AGENT.md 的解析。"""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name).resolve()
+        self.addCleanup(self._tmp.cleanup)
+
+    def _write(self, name: str, content: str) -> Path:
+        directory = self.root / ".fool" / "agents" / name
+        directory.mkdir(parents=True)
+        path = directory / "AGENT.md"
+        path.write_text(content, encoding="utf-8")
+        return path
+
+    def test_parses_frontmatter_and_body(self) -> None:
+        path = self._write("demo", """---
+name: demo-agent
+description: 一个演示用的 agent
+tools: read, bash
+model: some-model
+---
+
+你是一个演示 agent。
+第一行正文。
+""")
+        spec = agents.parse_agent_file(path, self.root)
+        self.assertEqual(spec.name, "demo-agent")
+        self.assertEqual(spec.description, "一个演示用的 agent")
+        self.assertEqual(spec.tools, ["read", "bash"])
+        self.assertEqual(spec.model, "some-model")
+        self.assertIn("你是一个演示 agent。", spec.prompt)
+        self.assertNotIn("---", spec.prompt)
+
+    def test_unknown_tool_is_rejected(self) -> None:
+        path = self._write("bad", """---
+name: bad
+tools: read, rm -rf
+---
+
+正文
+""")
+        with self.assertRaises(ValueError) as caught:
+            agents.parse_agent_file(path, self.root)
+        self.assertIn("rm -rf", str(caught.exception))
+
+    def test_no_frontmatter_uses_folder_name(self) -> None:
+        path = self._write("plain", "就是正文\n")
+        spec = agents.parse_agent_file(path, self.root)
+        self.assertEqual(spec.name, "plain")
+        self.assertEqual(spec.prompt, "就是正文")
+
+    def test_empty_tools_means_all_tools(self) -> None:
+        spec = agents.AgentSpec(name="x", tools=[])
+        self.assertEqual(spec.allowed_tools(), list(agents.KNOWN_TOOLS))
+
+    def test_find_agents_skips_broken_definitions(self) -> None:
+        self._write("good", "---\nname: good\ntools: read\n---\n正文\n")
+        self._write("broken", "---\nname: broken\ntools: nope\n---\n正文\n")
+        found = agents.find_agents(self.root)
+        self.assertEqual([agent.name for agent in found], ["good"])
+
+    def test_find_agent_raises_for_unknown(self) -> None:
+        with self.assertRaises(ValueError):
+            agents.find_agent("没有这个", self.root)
+
+    def test_repository_definitions_are_discoverable(self) -> None:
+        found = agents.find_agents(ROOT)
+        names = [agent.name for agent in found]
+        self.assertIn("sub-agent", names)
+        spec = agents.find_agent("sub-agent", ROOT)
+        self.assertTrue(spec.prompt)
+        self.assertIn("read", spec.tools)
+
+
+class ToolWhitelistTest(unittest.TestCase):
+    """工具白名单要真的管住：API 不给，模型硬调也不给。"""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name).resolve()
+        self._original_workspace = mini_agent.WORKSPACE
+        mini_agent.WORKSPACE = self.root
+        self.addCleanup(self._tmp.cleanup)
+        self.addCleanup(self._restore_workspace)
+
+    def _restore_workspace(self) -> None:
+        mini_agent.WORKSPACE = self._original_workspace
+
+    def test_only_whitelisted_tools_are_sent_to_api(self) -> None:
+        client = FakeClient([FakeResponse([text_block("好")], "end_turn")])
+        mini_agent.run_agent(
+            "干活", client=client, verbose=False,
+            agent=worker_spec(tools=["read"]),
+        )
+        sent = client.messages.calls[0]["tools"]
+        self.assertEqual([tool["name"] for tool in sent], ["read"])
+
+    def test_tool_outside_whitelist_is_refused(self) -> None:
+        """模型硬要写文件，白名单只有 read —— 不给执行。"""
+        client = FakeClient([
+            FakeResponse([tool_use("write", {"path": "x.txt", "content": "hi"})],
+                         "tool_use"),
+            FakeResponse([text_block("那就不写了")], "end_turn"),
+        ])
+        mini_agent.run_agent(
+            "写文件", client=client, verbose=False,
+            agent=worker_spec(tools=["read"]),
+        )
+        self.assertFalse((self.root / "x.txt").exists())
+        result = client.messages.calls[1]["messages"][-1]["content"][0]["content"]
+        self.assertIn("不在允许范围内", result)
+
+    def test_whitelisted_tool_still_works(self) -> None:
+        (self.root / "a.txt").write_text("hi\n", encoding="utf-8")
+        client = FakeClient([
+            FakeResponse([tool_use("read", {"path": "a.txt"})], "tool_use"),
+            FakeResponse([text_block("读完了")], "end_turn"),
+        ])
+        mini_agent.run_agent(
+            "读文件", client=client, verbose=False,
+            agent=worker_spec(tools=["read"]),
+        )
+        self.assertIn("hi", client.messages.calls[1]["messages"][-1]["content"][0]["content"])
+
+    def test_persona_replaces_identity(self) -> None:
+        client = FakeClient([FakeResponse([text_block("好")], "end_turn")])
+        mini_agent.run_agent(
+            "干活", client=client, verbose=False,
+            agent=worker_spec(tools=["read"], prompt="你是一个只会读文件的调研员。"),
+        )
+        system = client.messages.calls[0]["system"]
+        self.assertIn("你是一个只会读文件的调研员。", system)
+        self.assertNotIn("你叫「拙愚智能」", system)
+        # 工作原则还在
+        self.assertIn("先读后改", system)
+
+    def test_agent_model_override(self) -> None:
+        client = FakeClient([FakeResponse([text_block("好")], "end_turn")])
+        spec = worker_spec()
+        spec.model = "some-other-model"
+        mini_agent.run_agent("干活", client=client, verbose=False, agent=spec)
+        self.assertEqual(client.messages.calls[0]["model"], "some-other-model")
 
 
 class ConfirmChannelTest(unittest.TestCase):
@@ -131,6 +274,11 @@ class SubtaskPermissionTest(unittest.TestCase):
     def _restore_workspace(self) -> None:
         mini_agent.WORKSPACE = self._original_workspace
 
+    def _run(self, client, addr=None):
+        return agent_runner.run_agent_task(
+            worker_spec(), "干活", client=client, addr=addr
+        )
+
     def test_write_is_denied_without_channel(self) -> None:
         """没有确认通道时，有副作用的操作一律拒绝。"""
         client = FakeClient([
@@ -138,7 +286,7 @@ class SubtaskPermissionTest(unittest.TestCase):
                          "tool_use"),
             FakeResponse([text_block("好")], "end_turn"),
         ])
-        summary = spawn.run_subtask("写文件", client=client, addr=None)
+        summary = self._run(client, addr=None)
         self.assertFalse((self.root / "x.txt").exists())
         self.assertIn("好", summary)
 
@@ -156,7 +304,7 @@ class SubtaskPermissionTest(unittest.TestCase):
                              "tool_use"),
                 FakeResponse([text_block("写好了")], "end_turn"),
             ])
-            summary = spawn.run_subtask("写文件", client=client, addr=server.addr)
+            summary = self._run(client, addr=server.addr)
         finally:
             server.close()
 
@@ -172,7 +320,7 @@ class SubtaskPermissionTest(unittest.TestCase):
                              "tool_use"),
                 FakeResponse([text_block("那就不写了")], "end_turn"),
             ])
-            spawn.run_subtask("写文件", client=client, addr=server.addr)
+            self._run(client, addr=server.addr)
         finally:
             server.close()
 
@@ -192,7 +340,7 @@ class SubtaskPermissionTest(unittest.TestCase):
                 FakeResponse([tool_use("read", {"path": "a.txt"})], "tool_use"),
                 FakeResponse([text_block("读完了")], "end_turn"),
             ])
-            spawn.run_subtask("读文件", client=client, addr=server.addr)
+            self._run(client, addr=server.addr)
         finally:
             server.close()
 
@@ -201,56 +349,60 @@ class SubtaskPermissionTest(unittest.TestCase):
     def test_subtask_has_its_own_context(self) -> None:
         """子 agent 的上下文是全新的，父的对话它看不到。"""
         client = FakeClient([FakeResponse([text_block("总结")], "end_turn")])
-        summary = spawn.run_subtask("干活", client=client, addr=None)
+        summary = self._run(client)
         self.assertEqual(summary, "总结")
-        # 第一次请求里只有子任务这一条 user 消息
         self.assertEqual(len(client.messages.calls[0]["messages"]), 1)
 
 
 class DepthLimitTest(unittest.TestCase):
     def test_depth_limit_stops_nesting(self) -> None:
-        os.environ[spawn.DEPTH_ENV] = str(spawn.MAX_DEPTH)
+        os.environ[agent_runner.DEPTH_ENV] = str(agent_runner.MAX_DEPTH)
         try:
-            summary = spawn.run_subtask("再开一个", client=FakeClient([]), addr=None)
+            summary = agent_runner.run_agent_task(
+                worker_spec(), "再开一个", client=FakeClient([]), addr=None
+            )
         finally:
-            os.environ.pop(spawn.DEPTH_ENV, None)
+            os.environ.pop(agent_runner.DEPTH_ENV, None)
         self.assertIn("嵌套太深", summary)
 
 
-class SpawnScriptTest(unittest.TestCase):
-    """脚本层面的行为。"""
+class RunnerCliTest(unittest.TestCase):
+    """启动器的命令行行为。"""
 
-    def test_empty_task_is_rejected(self) -> None:
+    def test_missing_arguments_show_help(self) -> None:
         result = subprocess.run(
-            [sys.executable, str(SPAWN), "  "],
-            capture_output=True, timeout=60,
+            [sys.executable, str(RUNNER)], capture_output=True, timeout=60,
         )
         self.assertEqual(result.returncode, 2)
 
-    def test_script_is_discoverable_as_a_skill(self) -> None:
-        """得能被技能索引扫到，父 agent 才知道有这回事。"""
-        import skills
+    def test_list_shows_definitions(self) -> None:
+        result = subprocess.run(
+            [sys.executable, str(RUNNER), "--list"],
+            capture_output=True, timeout=60, cwd=str(ROOT),
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("sub-agent", result.stdout.decode("utf-8"))
 
-        found = skills.find_skills(ROOT)
-        names = [skill.name for skill in found]
-        self.assertIn("sub-agent", names)
-        index = skills.index_for(ROOT)
+    def test_unknown_agent_is_reported(self) -> None:
+        result = subprocess.run(
+            [sys.executable, str(RUNNER), "没有这个", "干活"],
+            capture_output=True, timeout=60, cwd=str(ROOT),
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("没有名为", result.stderr.decode("utf-8"))
+
+
+class IndexTest(unittest.TestCase):
+    def test_agent_index_mentions_how_to_dispatch(self) -> None:
+        index = agents.index_for(ROOT, runner="python src/agent_runner.py")
+        self.assertIn(agents.AGENT_TITLE, index)
         self.assertIn("sub-agent", index)
-        self.assertIn("spawn.py", index)
+        self.assertIn("python src/agent_runner.py", index)
 
-    def test_sub_agent_is_grouped_separately_from_domain_skills(self) -> None:
-        """子 agent 属于 agent 自身的能力，不能和领域技能混在一组。"""
-        import skills
-
-        found = {skill.name: skill for skill in skills.find_skills(ROOT)}
-        self.assertEqual(found["sub-agent"].kind, "agent")
-        self.assertEqual(found["fibonacci-bignum"].kind, "skill")
-
-        index = skills.index_for(ROOT)
-        self.assertIn(skills.AGENT_TITLE, index)
-        self.assertIn(skills.SKILL_TITLE, index)
-        # 两组是分开的，agent 那一组在后面
-        self.assertLess(index.index(skills.SKILL_TITLE), index.index(skills.AGENT_TITLE))
+    def test_system_prompt_has_agent_section(self) -> None:
+        prompt = mini_agent.build_system_prompt(ROOT)
+        self.assertIn(agents.AGENT_TITLE, prompt)
+        self.assertIn("sub-agent", prompt)
 
 
 if __name__ == "__main__":
