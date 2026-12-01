@@ -341,6 +341,116 @@ class WebServerTest(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("不能为空", payload["error"])
 
+    def test_auto_mode_skips_the_confirmation(self) -> None:
+        """自动允许模式下，写文件不再弹确认卡片，直接执行。"""
+        (self.root / "a.txt").write_text("hello\n", encoding="utf-8")
+        write_client = FakeClient([
+            FakeResponse([tool_use_block("write", {"path": "auto.txt",
+                                                 "content": "x"})], "tool_use"),
+            FakeResponse([text_block("写完了")], "end_turn"),
+        ])
+        server = web_server.create_server("127.0.0.1", 0, client=write_client)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        try:
+            request = urllib.request.Request(
+                base + "/api/chat",
+                data=json.dumps({
+                    "message": "写文件",
+                    "session_id": "auto-mode",
+                    "mode": "auto",
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            events = []
+            with urllib.request.urlopen(request, timeout=15) as response:
+                for raw in response:
+                    line = raw.decode("utf-8").strip()
+                    if line.startswith("data:"):
+                        events.append(json.loads(line[5:].strip()))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+        self.assertNotIn("confirm", [event["type"] for event in events])
+        self.assertIn("tool_result", [event["type"] for event in events])
+        self.assertTrue((self.root / "auto.txt").exists())
+
+    def test_ask_mode_asks_for_confirmation(self) -> None:
+        """逐次询问模式下，写文件要弹确认卡片，用户点了才执行。"""
+        write_client = FakeClient([
+            FakeResponse([tool_use_block("write", {"path": "ask.txt",
+                                                 "content": "x"})], "tool_use"),
+            FakeResponse([text_block("写完了")], "end_turn"),
+        ])
+        server = web_server.create_server("127.0.0.1", 0, client=write_client)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        events: List[Dict[str, Any]] = []
+
+        def chat() -> None:
+            request = urllib.request.Request(
+                base + "/api/chat",
+                data=json.dumps({
+                    "message": "写文件",
+                    "session_id": "ask-mode",
+                    "mode": "ask",
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(request, timeout=30) as response:
+                for raw in response:
+                    line = raw.decode("utf-8").strip()
+                    if line.startswith("data:"):
+                        events.append(json.loads(line[5:].strip()))
+
+        worker = threading.Thread(target=chat, daemon=True)
+        worker.start()
+        try:
+            # 等确认卡片出现
+            request_id = ""
+            for _ in range(100):
+                for event in list(events):
+                    if event.get("type") == "confirm":
+                        request_id = event["id"]
+                if request_id:
+                    break
+                threading.Event().wait(0.05)
+            self.assertTrue(request_id, "没有收到 confirm 事件")
+
+            # 用户点了「允许」
+            request = urllib.request.Request(
+                base + "/api/confirm",
+                data=json.dumps({"request_id": request_id,
+                                 "approved": True}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(request, timeout=10) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+            self.assertTrue(payload["ok"])
+
+            worker.join(timeout=30)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+        self.assertIn("confirm", [event["type"] for event in events])
+        self.assertTrue((self.root / "ask.txt").exists())
+
+    def test_unknown_mode_is_ignored(self) -> None:
+        """非法模式值不能把会话搞坏，按默认的问询模式来。"""
+        events = self.stream_chat("试探", session_id="bad-mode")
+        self.assertEqual(events[0]["type"], "session")
+        session = web_server.get_session("bad-mode")
+        self.assertEqual(session.mode, web_server.MODE_ASK)
+
     def test_unknown_path_returns_404(self) -> None:
         with self.assertRaises(urllib.error.HTTPError) as caught:
             self.get("/no-such-page")

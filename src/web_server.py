@@ -51,6 +51,11 @@ MAX_BODY = 1_000_000        # 单次请求体上限，防止被塞爆内存
 MAX_SESSIONS = 200          # 内存里最多保留多少个会话
 CONFIRM_TIMEOUT = 180       # 等用户点确认的最长秒数
 CONFIRM_PING = 15           # 等待期间每多少秒探一次连接还在不在
+
+# 操作权限模式
+MODE_ASK = "ask"            # 每次写文件/执行命令都要用户点允许
+MODE_AUTO = "auto"          # 自动放行，不问
+MODES = (MODE_ASK, MODE_AUTO)
 SSE_HEADERS = {
     "Content-Type": "text/event-stream; charset=utf-8",
     "Cache-Control": "no-cache, no-transform",
@@ -76,7 +81,7 @@ STATIC_FILES = {
 # ─────────────────────────────────────────────
 
 class Session:
-    """一个浏览器会话：对话历史 + 串行锁。
+    """一个浏览器会话：对话历史 + 串行锁 + 操作权限模式。
 
     同一会话的并发请求会排队执行，避免两轮对话同时改同一个 history
     导致 user/assistant 顺序错乱；不同会话之间互不影响。
@@ -85,6 +90,10 @@ class Session:
     def __init__(self) -> None:
         self.history: list = []
         self.lock = threading.Lock()
+        # 操作权限模式：
+        #   ask  每次写文件/执行命令都要用户点允许
+        #   auto 自动放行，不问
+        self.mode: str = MODE_ASK
 
 
 _sessions: "OrderedDict[str, Session]" = OrderedDict()
@@ -153,13 +162,18 @@ def _drop_confirm(request_id: str) -> None:
         _pending_confirms.pop(request_id, None)
 
 
-def make_confirm_callback(emit, timeout: int = CONFIRM_TIMEOUT):
+def make_confirm_callback(emit, timeout: int = CONFIRM_TIMEOUT, session=None):
     """做一个确认回调：把询问推给前端，等用户点允许 / 拒绝。
 
     返回 False 表示拒绝（或超时），agent 不会执行这次操作。
+
+    session 的 mode 是 auto 时直接放行——不打扰用户，但操作照旧记在
+    处理步骤里（前端能看到 agent 干了什么）。
     """
 
     def confirm(name, args) -> bool:
+        if session is not None and getattr(session, "mode", MODE_ASK) == MODE_AUTO:
+            return True
         request_id = uuid.uuid4().hex
         entry = _register_confirm(request_id)
         try:
@@ -336,6 +350,11 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             session_id = uuid.uuid4().hex
         session = get_session(session_id)
 
+        # 操作权限模式：ask（每次都问）/ auto（自动放行）
+        mode = str(payload.get("mode") or "").strip()
+        if mode in MODES:
+            session.mode = mode
+
         # 先发响应头，之后逐步往这条连接里写 SSE 事件
         self.send_response(200)
         for name, value in SSE_HEADERS.items():
@@ -358,7 +377,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         # 需要确认时：把询问推给前端，等用户点允许 / 拒绝
         confirm_callback = None
         if getattr(self.server, "require_confirm", True):
-            confirm_callback = make_confirm_callback(emit)
+            confirm_callback = make_confirm_callback(emit, session=session)
 
         # 子 agent 在别的进程里，它要写文件/执行命令时通过这个服务问用户。
         # 只监听本机，端口随机，请求结束就关。

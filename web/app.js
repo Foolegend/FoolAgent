@@ -12,10 +12,18 @@
   const statusEl = document.getElementById("status");
   const modelLine = document.getElementById("model-line");
   const workspaceEl = document.getElementById("workspace");
+  const modeEl = document.getElementById("mode");
 
   const EMPTY_TEMPLATE = messagesEl.innerHTML;
   const SESSION_KEY = "dayu.session";
+  const MODE_KEY = "dayu.mode";
   const MAX_STEP_LABEL = 999;
+
+  // 操作权限模式：ask = 每次写文件/执行命令都要点允许；auto = 自动放行
+  const MODE_LABELS = {
+    ask: "每次询问",
+    auto: "自动允许",
+  };
 
   const TOOL_META = {
     read: { icon: "📄", label: "读取文件" },
@@ -28,6 +36,7 @@
     busy: false,
     controller: null,
     sessionId: readSession(),
+    mode: readMode(),
   };
 
   // ── 会话 id ────────────────────────────────────────────
@@ -46,6 +55,48 @@
       localStorage.setItem(SESSION_KEY, id);
     } catch {
       /* 隐私模式下 localStorage 不可用，忽略 */
+    }
+  }
+
+  // ── 操作权限模式 ──────────────────────────────────────────
+  function readMode() {
+    try {
+      const saved = localStorage.getItem(MODE_KEY);
+      return saved === "auto" ? "auto" : "ask";
+    } catch {
+      return "ask";
+    }
+  }
+
+  function saveMode(mode) {
+    state.mode = mode === "auto" ? "auto" : "ask";
+    try {
+      localStorage.setItem(MODE_KEY, state.mode);
+    } catch {
+      /* 隐私模式下 localStorage 不可用，忽略 */
+    }
+    renderMode();
+  }
+
+  function renderMode() {
+    if (!modeEl) return;
+    const label = MODE_LABELS[state.mode] || MODE_LABELS.ask;
+    modeEl.textContent = label;
+    modeEl.classList.toggle("auto", state.mode === "auto");
+    modeEl.title =
+      state.mode === "auto"
+        ? "当前：自动允许写文件 / 执行命令（点一下改回逐次询问）"
+        : "当前：写文件 / 执行命令前都要你点允许（点一下改成自动允许）";
+  }
+
+  function toggleMode() {
+    const next = state.mode === "auto" ? "ask" : "auto";
+    saveMode(next);
+    if (next === "auto") {
+      setStatus("running", "自动允许");
+      console.warn("已切到自动允许：agent 的写文件和命令执行不再逐次确认。");
+    } else {
+      setStatus("idle", "空闲");
     }
   }
 
@@ -578,7 +629,11 @@
       const response = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: text, session_id: state.sessionId }),
+        body: JSON.stringify({
+          message: text,
+          session_id: state.sessionId,
+          mode: state.mode,
+        }),
         signal: state.controller.signal,
       });
 
@@ -694,6 +749,7 @@
   });
 
   resetBtn.addEventListener("click", resetChat);
+  modeEl?.addEventListener("click", toggleMode);
 
   // 空状态的建议问题用事件委托，重置后依然有效
   messagesEl.addEventListener("click", (event) => {
@@ -705,6 +761,7 @@
 
   // ── 启动 ───────────────────────────────────────────────
   loadInfo();
+  renderMode();
   resizeInput();
   inputEl.focus();
 })();

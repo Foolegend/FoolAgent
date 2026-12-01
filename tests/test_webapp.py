@@ -184,6 +184,29 @@ class WebAppRenderTest(unittest.TestCase):
         ])
         self.assertEqual(len(state["tools"]), 1)
 
+    # ── 模式开关 ─────────────────────────────────────────────
+
+    def test_mode_button_shows_current_mode(self) -> None:
+        state = self.render([])
+        self.assertIn("modeLabel", state)
+        # 默认是「每次询问」
+        self.assertIn("每次询问", state["modeLabel"])
+
+    def test_clicking_mode_button_toggles_it(self) -> None:
+        state = self.render([
+            {"type": "__click_mode"},
+        ])
+        self.assertIn("自动允许", state["modeLabel"])
+        self.assertTrue(state["modeAuto"])
+
+    def test_clicking_twice_returns_to_ask(self) -> None:
+        state = self.render([
+            {"type": "__click_mode"},
+            {"type": "__click_mode"},
+        ])
+        self.assertIn("每次询问", state["modeLabel"])
+        self.assertFalse(state["modeAuto"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

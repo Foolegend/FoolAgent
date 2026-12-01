@@ -160,6 +160,37 @@ button {
   transition: color 0.15s, border-color 0.15s, background 0.15s;
 }
 
+/* 操作权限模式开关 */
+.mode {
+  background: transparent;
+  color: var(--muted);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 6px 12px;
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: color 0.15s, border-color 0.15s, background 0.15s;
+}
+
+.mode:hover {
+  color: var(--text);
+  border-color: #33415a;
+  background: rgba(255, 255, 255, 0.03);
+}
+
+/* 自动允许：得显眼，别让人以为还在逐次确认 */
+.mode.auto {
+  color: #fbbf24;
+  border-color: rgba(251, 191, 36, 0.5);
+  background: rgba(251, 191, 36, 0.1);
+}
+
+.mode.auto:hover {
+  color: #fcd34d;
+  border-color: rgba(251, 191, 36, 0.7);
+  background: rgba(251, 191, 36, 0.16);
+}
+
 .ghost:hover {
   color: var(--text);
   border-color: #33415a;

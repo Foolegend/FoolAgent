@@ -1481,6 +1481,7 @@ def _interactive_loop(client, verbose, confirmer) -> None:
     """交互循环本体。单独拆出来是为了让确认服务能用 try/finally 关掉。"""
     history = []
     print("\n交互模式已启动，直接输入问题回车发送。输入 /help 查看命令。")
+    print("操作权限：每次询问（写文件 / 执行命令前会问你；/yes 可切成自动允许）")
 
     while True:
         try:
@@ -1516,11 +1517,12 @@ def _interactive_loop(client, verbose, confirmer) -> None:
             continue
         if command == "/yes":
             confirmer.state["auto"] = True
-            print("已切换：后续写文件 / 执行命令自动允许（/ask 切回逐次询问）。")
+            print("已切换到【自动允许】：后续写文件 / 执行命令不再逐次问。"
+                  "（/ask 切回逐次询问）")
             continue
         if command == "/ask":
             confirmer.state["auto"] = False
-            print("已切换：每次写文件 / 执行命令前都会问一遍。")
+            print("已切换到【每次询问】：写文件 / 执行命令前都会问一遍。")
             continue
 
         # Ctrl-C 打断本轮：把历史回滚到本轮开始前，避免留下半截对话

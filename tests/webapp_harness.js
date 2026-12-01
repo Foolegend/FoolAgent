@@ -11,17 +11,21 @@ const path = require("path");
 // ── 最小 DOM ────────────────────────────────────────────────
 
 class FakeClassList {
+  // 和 node._classes 共用同一个集合——否则 classList.add 改了、
+  // className 却没变，样式断言就全瞎了
   constructor(node) {
     this.node = node;
-    this.set = new Set();
   }
-  add(...names) { names.forEach((n) => this.set.add(n)); }
-  remove(...names) { names.forEach((n) => this.set.delete(n)); }
-  contains(name) { return this.set.has(name); }
+  get set() { return this.node._classes; }
+  add(...names) { names.forEach((n) => this.node._classes.add(n)); }
+  remove(...names) { names.forEach((n) => this.node._classes.delete(n)); }
+  contains(name) { return this.node._classes.has(name); }
   toggle(name, force) {
-    const want = force === undefined ? !this.set.has(name) : !!force;
-    if (want) this.set.add(name);
-    else this.set.delete(name);
+    const want = force === undefined
+      ? !this.node._classes.has(name)
+      : !!force;
+    if (want) this.node._classes.add(name);
+    else this.node._classes.delete(name);
     return want;
   }
 }
@@ -151,6 +155,7 @@ const events = JSON.parse(process.argv[3] || "[]");
 
 const document = buildDocument([
   "messages", "input", "send", "reset", "status", "model-line", "workspace",
+  "mode",
 ]);
 
 const localStorage = {
@@ -203,6 +208,12 @@ for (const event of events) {
     else entry.deny.click();
     continue;
   }
+  // "__click_mode" 点顶栏那个模式开关
+  if (event.type === "__click_mode") {
+    const button = document.getElementById("mode");
+    (button.listeners.click || []).forEach((fn) => fn({ target: button }));
+    continue;
+  }
   fakeWindow.__test.handleEvent(event, turn);
   // 增量渲染是节流（50ms）的，这里同步冲掉定时器
   if (turn.renderTimer) {
@@ -214,9 +225,12 @@ for (const event of events) {
 
 const root = turn.root;
 const answer = root.querySelector(".answer");
+const modeButton = document.getElementById("mode");
 
 const summary = {
   answerHtml: answer ? answer.innerHTML : "",
+  modeLabel: modeButton ? modeButton.textContent : "",
+  modeAuto: modeButton ? modeButton._classes.has("auto") : false,
   notes: root.querySelectorAll(".item.note").map((n) => n.textContent),
   thinking: root.querySelectorAll(".item.think").map((n) => n.textContent),
   tools: root.querySelectorAll(".tool").map((t) => ({
