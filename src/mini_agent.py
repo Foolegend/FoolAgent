@@ -55,6 +55,12 @@ except ImportError:  # 同上
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import agents
 
+try:
+    import delegate
+except ImportError:  # 同上
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import delegate
+
 
 # ─────────────────────────────────────────────
 # 配置
@@ -986,15 +992,51 @@ TOOL_IMPL = {
 }
 
 # ─────────────────────────────────────────────
+# 派活通道（delegate）
+# ─────────────────────────────────────────────
+# delegate 不是原语：它是父 agent 独有的委派通道，不碰工作区，
+# 只把子任务交给另一个执行者。所以它不进 TOOLS/TOOL_IMPL——
+# 那两个注册表只放 read/write/edit/bash 四个原语。
+#
+# 谁有它：只有父 agent（没有 AGENT.md 人格的那个）。
+# 子 agent 的工具集由 AGENT.md 的 tools: 白名单决定，
+# 而白名单只认原语（agents.KNOWN_TOOLS），所以子 agent 拿不到 delegate。
+DELEGATE_TOOL = "delegate"
+
+
+def tool_delegate(task: str, agent: str, timeout: int = 600) -> str:
+    """把一个自成一体的子任务派给另一个 agent 去干。
+
+    子 agent 跑在独立进程里（见 delegate.py）：上下文是空的，
+    工具按它自己的白名单限制，有副作用的操作照样会转问用户。
+    """
+    return delegate.run(task=task, agent=agent, base=WORKSPACE, timeout=timeout)
+
+
+def build_api_tools(allowed_tools, specs=()) -> list:
+    """给 API 的工具清单。
+
+    delegate 的描述里要列出当前能派的 agent（磁盘上随时会变），
+    所以它的 schema 不在静态的 TOOLS 里，每次现取。
+    """
+    tools = [tool for tool in TOOLS if tool["name"] in allowed_tools]
+    if DELEGATE_TOOL in allowed_tools and specs:
+        tools.append(delegate.schema(specs))
+    return tools
+
+
+# 可执行的工具：四个原语 + 派活通道。白名单校验只管"能不能调"，
+# 这里管"调了之后跑什么"。
+CALLABLE_TOOLS = {**TOOL_IMPL, DELEGATE_TOOL: tool_delegate}
+
+# ─────────────────────────────────────────────
 # System Prompt（刻意保持极简，学 Pi）
 # ─────────────────────────────────────────────
 
 AGENT_NAME = "拙愚智能"
 
 # 默认身份：没有指定 agent 定义时用这个
-_DEFAULT_IDENTITY = f"""你叫「{AGENT_NAME}」，是一个运行在终端里的编程助手。
-
-你有四个工具：read、write、edit、bash。所有复杂任务都基于这四个原语完成。"""
+_DEFAULT_IDENTITY = f"""你叫「{AGENT_NAME}」，是一个运行在终端里的编程助手。"""
 
 # 工作原则 + 回复风格。不管是默认身份还是派出去的 agent，都遵守这套
 _PRINCIPLES = """
@@ -1010,21 +1052,30 @@ _PRINCIPLES = """
 
 SYSTEM_PROMPT = _DEFAULT_IDENTITY + _PRINCIPLES
 
+# 四个原语：唯一能碰工作区的工具。子 agent 的 AGENT.md 白名单只认这些。
 ALL_TOOL_NAMES = ("read", "write", "edit", "bash")
 
 
 def _tool_block(tool_names) -> str:
     """说清楚这个 agent 有哪些工具可用。"""
-    names = list(tool_names or ALL_TOOL_NAMES)
-    if names == list(ALL_TOOL_NAMES):
-        # 默认情况保持原文不变
-        return "你有四个工具：read、write、edit、bash。所有复杂任务都基于这四个原语完成。"
-    if not names:
-        return "你没有可用的工具，只能看和说，不能动手。"
-    return (
-        f"你只能使用这些工具：{'、'.join(names)}。"
-        "所有复杂任务都基于这些原语完成，其它工具不可用。"
-    )
+    names = list(tool_names) if tool_names is not None else list(ALL_TOOL_NAMES)
+    # 按原语的固定顺序列，避免集合迭代顺序让措辞在两种分支间乱跳
+    primitives = [n for n in ALL_TOOL_NAMES if n in names]
+    if not primitives:
+        return "你没有可用的原语工具，只能看和说，不能动手。"
+    if primitives == list(ALL_TOOL_NAMES):
+        text = "你有四个原语工具：read、write、edit、bash。所有复杂任务都基于这四个原语完成。"
+    else:
+        text = (
+            f"你只能使用这些原语工具：{'、'.join(primitives)}。"
+            "所有复杂任务都基于这些原语完成，其它工具不可用。"
+        )
+    if DELEGATE_TOOL in names:
+        text += (
+            "另外有 delegate 工具：把一个自成一体的子任务交给专门的 agent 去干"
+            "（可派的 agent 见该工具的说明）。"
+        )
+    return text
 
 
 # 有副作用的工具：执行前先问过用户（read 是只读的，不用问）
@@ -1032,13 +1083,20 @@ CONFIRM_TOOLS = {"write", "edit", "bash"}
 
 
 def build_system_prompt(workspace=None, persona=None, tool_names=None) -> str:
-    """system prompt = 身份 + 跨会话记忆 + agent 索引 + 技能索引 + 工作原则。
+    """system prompt = 身份 + 跨会话记忆 + 派活说明 + 技能索引 + 工作原则。
 
     persona 给了就用它当身份（派出去的 agent 有自己的人格），
     否则用默认身份。上下文每次调用时现取：记了新东西、放了新技能包，
     下次提问就生效。
+
+    tool_names 不给时按"默认的父 agent"算——它有 delegate（如果存在可派的 agent）。
+    派活说明只给有 delegate 的调用方；子 agent 看不到这些。
     """
     base = Path(workspace) if workspace is not None else WORKSPACE
+    names = (
+        list(tool_names) if tool_names is not None
+        else list(ALL_TOOL_NAMES) + [DELEGATE_TOOL]
+    )
 
     blocks = []
     # 记忆放前面：它说的是"你是谁、用户要什么"，比索引更贴近对话
@@ -1048,18 +1106,17 @@ def build_system_prompt(workspace=None, persona=None, tool_names=None) -> str:
     if memory_block:
         blocks.append(memory_block)
 
-    # agent 定义：能派出去独立干活的那些
-    runner = "python src/agent_runner.py" if (base / "src" / "agent_runner.py").is_file() else ""
-    agents_block = agents.index_for(base, runner=runner)
-    if agents_block:
-        blocks.append(agents_block)
+    # 派活说明：名单和职责在 delegate 工具的描述里，这里只点判断标准。
+    # 没有 delegate、或者根本没有可派的 agent，就不提这回事。
+    if DELEGATE_TOOL in names and agents.find_agents(base):
+        blocks.append(agents.delegate_note())
 
     skills_block = skills.index_for(base)
     if skills_block:
         blocks.append(skills_block)
 
     if persona:
-        head = f"{persona}\n\n{_tool_block(tool_names)}"
+        head = f"{persona}\n\n{_tool_block(names)}"
     else:
         head = _DEFAULT_IDENTITY
 
@@ -1169,14 +1226,19 @@ def run_agent(
     # agent 定义决定人格、工具白名单、模型；没给就是默认的那个 agent
     if agent is not None:
         allowed_tools = set(agent.allowed_tools(ALL_TOOL_NAMES))
-        api_tools = [tool for tool in TOOLS if tool["name"] in allowed_tools]
         persona = agent.prompt
         model = agent.model or MODEL
+        # 子 agent 没有 delegate：它的白名单只认四个原语
+        delegate_specs = []
     else:
         allowed_tools = set(ALL_TOOL_NAMES)
-        api_tools = TOOLS
         persona = None
         model = MODEL
+        # 父 agent 才派活；没有 agent 定义就没这条通道
+        delegate_specs = delegate.specs(WORKSPACE)
+        if delegate_specs:
+            allowed_tools.add(DELEGATE_TOOL)
+    api_tools = build_api_tools(allowed_tools, delegate_specs)
 
     def emit(event):
         """把进度推给调用方。回调异常直接向上抛：Web 端靠它感知浏览器断开。"""
@@ -1324,7 +1386,7 @@ def run_agent(
                             "请停下来向用户说明情况，给出别的方案或者直接问用户该怎么办。"
                         )
                     emit({"type": "tool_denied", "id": block_id, "name": name})
-                elif name not in TOOL_IMPL:
+                elif name not in CALLABLE_TOOLS:
                     result = f"错误：未知工具 {name}"
                 elif name not in allowed_tools:
                     # 白名单外的工具：就算模型硬要调，也不给
@@ -1334,7 +1396,7 @@ def run_agent(
                     )
                 else:
                     try:
-                        result = TOOL_IMPL[name](**args)
+                        result = CALLABLE_TOOLS[name](**args)
                     except Exception as e:
                         result = f"错误：{e}"
 
@@ -1403,6 +1465,8 @@ def _describe_tool(name, args) -> str:
         return f"写入文件：{args.get('path', '')}"
     if name == "edit":
         return f"修改文件：{args.get('path', '')}"
+    if name == DELEGATE_TOOL:
+        return f"派活给 agent「{args.get('agent', '')}」"
     return name
 
 
@@ -1567,12 +1631,21 @@ if __name__ == "__main__":
     try:
         client = _build_client()
         if prompt:
-            run_agent(
-                prompt,
-                client=client,
-                on_text=_write_chunk,
-                on_confirm=_make_confirmer(),
-            )
+            # 单次任务也起确认服务：派出去的子 agent 要写文件/执行命令时，
+            # 同样得有一条通道回来问用户。
+            confirmer = _make_confirmer()
+            server = confirm.ConfirmServer(confirmer)
+            confirm.set_addr(server.addr)
+            try:
+                run_agent(
+                    prompt,
+                    client=client,
+                    on_text=_write_chunk,
+                    on_confirm=confirmer,
+                )
+            finally:
+                server.close()
+                confirm.set_addr(None)
             print()
         else:
             interactive(client=client)

@@ -393,16 +393,117 @@ class RunnerCliTest(unittest.TestCase):
 
 
 class IndexTest(unittest.TestCase):
-    def test_agent_index_mentions_how_to_dispatch(self) -> None:
-        index = agents.index_for(ROOT, runner="python src/agent_runner.py")
-        self.assertIn(agents.AGENT_TITLE, index)
-        self.assertIn("sub-agent", index)
-        self.assertIn("python src/agent_runner.py", index)
+    def test_skill_agent_is_discoverable_and_skill_aware(self) -> None:
+        spec = agents.find_agent("math-operations", ROOT)
+        self.assertIn("SKILL.md", spec.prompt)
+        self.assertIn("fibonacci-bignum", spec.prompt)
+        self.assertIn("斐波那契", spec.description)
+        self.assertIn("bash", spec.allowed_tools())
 
-    def test_system_prompt_has_agent_section(self) -> None:
+        prompt = mini_agent.build_system_prompt(
+            ROOT, persona=spec.prompt, tool_names=spec.allowed_tools()
+        )
+        self.assertIn("技能", prompt)
+
+    def test_delegate_note_is_in_parent_prompt(self) -> None:
         prompt = mini_agent.build_system_prompt(ROOT)
         self.assertIn(agents.AGENT_TITLE, prompt)
-        self.assertIn("sub-agent", prompt)
+        self.assertIn("delegate", prompt)
+
+    def test_delegate_note_is_absent_for_subagents(self) -> None:
+        spec = agents.find_agent("sub-agent", ROOT)
+        prompt = mini_agent.build_system_prompt(
+            ROOT, persona=spec.prompt, tool_names=spec.allowed_tools()
+        )
+        self.assertNotIn(agents.AGENT_TITLE, prompt)
+
+
+class DispatchTest(unittest.TestCase):
+    """父 agent 自动派活：delegate 工具，子 agent 拿不到。"""
+
+    def setUp(self) -> None:
+        # run_agent 用 mini_agent.WORKSPACE 找 .fool/agents，固定到仓库根，
+        # 免得从别的目录跑测试时找不到 agent 定义。
+        self._original_workspace = mini_agent.WORKSPACE
+        mini_agent.WORKSPACE = ROOT
+        self.addCleanup(self._restore_workspace)
+
+    def _restore_workspace(self) -> None:
+        mini_agent.WORKSPACE = self._original_workspace
+
+    def _names(self, tools):
+        return [tool["name"] for tool in tools]
+
+    def test_parent_tools_include_delegate_with_roster(self) -> None:
+        specs = agents.find_agents(ROOT)
+        allowed = set(mini_agent.ALL_TOOL_NAMES) | {mini_agent.DELEGATE_TOOL}
+        tools = mini_agent.build_api_tools(allowed, specs)
+        by_name = {tool["name"]: tool for tool in tools}
+        self.assertIn("delegate", by_name)
+        description = by_name["delegate"]["description"]
+        for spec in specs:
+            self.assertIn(spec.name, description)
+            self.assertIn(spec.description, description)
+
+    def test_subagent_tools_have_no_delegate(self) -> None:
+        spec = agents.find_agent("sub-agent", ROOT)
+        tools = mini_agent.build_api_tools(spec.allowed_tools(), [])
+        self.assertNotIn("delegate", self._names(tools))
+        self.assertEqual(sorted(self._names(tools)),
+                         ["bash", "edit", "read", "write"])
+
+    def test_agent_allowlist_rejects_delegate(self) -> None:
+        """delegate 是父 agent 独占的，AGENT.md 里写它会报错。"""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        directory = Path(tmp.name) / '.fool' / 'agents' / 'bad'
+        directory.mkdir(parents=True)
+        manifest = directory / "AGENT.md"
+        manifest.write_text(
+            "---\nname: bad\ntools: read, delegate\n---\n正文\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(ValueError) as caught:
+            agents.parse_agent_file(manifest, Path(tmp.name))
+        self.assertIn("delegate", str(caught.exception))
+
+    def test_delegate_run_reports_unknown_agent(self) -> None:
+        result = mini_agent.delegate.run("干活", "没有这个", ROOT)
+        self.assertIn("没有名为", result)
+        self.assertIn("sub-agent", result)
+
+    def test_delegate_run_rejects_empty_task(self) -> None:
+        result = mini_agent.delegate.run("", "sub-agent", ROOT)
+        self.assertIn("任务描述是空的", result)
+
+    def test_parent_loop_routes_delegate_tool(self) -> None:
+        """父 loop 里调 delegate → 走到 delegate.run，把结论回给模型。"""
+        from unittest import mock
+
+        client = FakeClient([
+            FakeResponse(
+                [tool_use("delegate", {"agent": "sub-agent", "task": "调研"})],
+                "tool_use",
+            ),
+            FakeResponse([text_block("收到")], "end_turn"),
+        ])
+        with mock.patch.object(
+            mini_agent.delegate, "run", return_value="子 agent 的结论"
+        ) as run:
+            summary = mini_agent.run_agent("派活", client=client, verbose=False)
+
+        run.assert_called_once()
+        self.assertEqual(run.call_args.kwargs['agent'], 'sub-agent')
+        tool_result = client.messages.calls[1]["messages"][-1]["content"][0]
+        self.assertEqual(tool_result["content"], "子 agent 的结论")
+        self.assertIn("收到", summary)
+
+    def test_subagent_loop_never_gets_delegate(self) -> None:
+        spec = agents.find_agent("sub-agent", ROOT)
+        client = FakeClient([FakeResponse([text_block("好")], "end_turn")])
+        mini_agent.run_agent("干活", client=client, verbose=False, agent=spec)
+        sent = [tool["name"] for tool in client.messages.calls[0]["tools"]]
+        self.assertNotIn("delegate", sent)
 
 
 if __name__ == "__main__":

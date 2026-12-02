@@ -30,6 +30,7 @@
     write: { icon: "✍️", label: "写入文件" },
     edit: { icon: "🩹", label: "编辑文件" },
     bash: { icon: "💻", label: "执行命令" },
+    delegate: { icon: "🤝", label: "派给子 agent" },
   };
 
   const state = {
@@ -149,6 +150,12 @@
         const lines = [`path: ${args.path ?? ""}`];
         if (args.offset) lines.push(`offset: ${args.offset}`);
         if (args.limit && args.limit !== 2000) lines.push(`limit: ${args.limit}`);
+        return lines.join("\n");
+      }
+      case "delegate": {
+        const lines = [`agent: ${args.agent ?? ""}`];
+        if (args.timeout) lines.push(`timeout: ${args.timeout}s`);
+        lines.push("", truncate(args.task, 600));
         return lines.join("\n");
       }
       default:

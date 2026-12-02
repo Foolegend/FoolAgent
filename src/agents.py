@@ -125,30 +125,40 @@ def find_agent(name, base=None, agents_dir=None) -> AgentSpec:
     )
 
 
-def format_index(agents, runner: str = "") -> str:
-    """把 agent 定义列表拼成给模型看的索引段落。
+def format_index(specs) -> str:
+    """把 agent 定义列表拼成一段给人/模型看的名册（含工具和模型）。
 
-    runner 是派活命令的模板（不含 agent 名字），给了才写进去。
+    system prompt 里不用它——名单在 delegate 工具的描述里。
+    这个函数留给需要完整名册的场合（排查、--list 之类）。
     """
-    if not agents:
+    if not specs:
         return ""
 
     lines = [AGENT_TITLE]
-    for agent in agents:
-        lines.append(f"- {agent.name}：{agent.description}")
-        lines.append(f"  定义文件：{agent.manifest}")
-        if agent.tools:
-            lines.append(f"  可用工具：{'、'.join(agent.allowed_tools())}")
-        if agent.model:
-            lines.append(f"  使用模型：{agent.model}")
-    if runner:
-        lines.append(
-            f"派它出去干活：{runner} <名字> \"任务描述\"。"
-            "派出去的那个 agent 上下文是干净的，只把结论回报给你。"
-        )
+    for spec in specs:
+        lines.append(f"- {spec.name}：{spec.description}")
+        lines.append(f"  定义文件：{spec.manifest}")
+        if spec.tools:
+            lines.append(f"  可用工具：{'、'.join(spec.allowed_tools())}")
+        if spec.model:
+            lines.append(f"  使用模型：{spec.model}")
     return "\n".join(lines)
 
 
-def index_for(base=None, agents_dir=None, runner: str = "") -> str:
-    """一步到位：扫描 + 拼索引。没有 agent 定义时返回空字符串。"""
-    return format_index(find_agents(base, agents_dir), runner)
+def index_for(base=None, agents_dir=None) -> str:
+    """一步到位：扫描 + 拼完整名册。没有 agent 定义时返回空字符串。"""
+    return format_index(find_agents(base, agents_dir))
+
+
+def delegate_note() -> str:
+    """父 agent 的派活提示（放进 system prompt）。
+
+    可派的 agent 名单和职责在 delegate 工具的描述里——那是模型做选择的地方，
+    这里只点一句有这么条路、以及判断标准。
+    """
+    return "\n".join([
+        AGENT_TITLE,
+        "派活用 delegate 工具：agent 填职责最贴题的那个名字，task 写清楚要做什么。",
+        "职责明显匹配且任务可独立交付时才派；简单问答、弱相关、拆不开的任务自己直接做。",
+        "用户点名了某个 agent 时按用户说的派。",
+    ])

@@ -1,6 +1,6 @@
 ---
 name: sub-agent
-description: 被派出去干活的独立 worker——拿到一个自成一体的子任务，在干净的上下文里完成，只把结论回报回去
+description: 适合可独立交付且需要多步探索或执行的子任务的 worker，在干净上下文中完成任务并只回报结论
 tools: read, write, edit, bash
 ---
 

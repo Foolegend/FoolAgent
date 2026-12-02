@@ -6,7 +6,8 @@
     python src/agent_runner.py --list
 
 agent 定义在 .fool/agents/<名字>/AGENT.md（人格 + 工具白名单 + 模型）。
-这个脚本读它，然后在**独立进程**里跑一个干净的 agent：
+这个脚本读它，然后在**独立进程**里跑一个干净的 agent
+（平时由父 agent 的 delegate 工具调用，也可以手动跑）：
   - 上下文是空的，看不到父 agent 的对话
   - 工具按白名单限制
   - 提示词用定义里的人格

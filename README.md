@@ -3,6 +3,9 @@
 基于 Pi 哲学的最小 Agent Loop：**四个原子工具 + 一个 while 循环，不做任何框架抽象**。
 
 > 设计原则照搬 Pi：工具永远只有 4 个，能力扩展靠 `bash` 调 CLI，而不是不断加工具。
+>
+> 唯一的例外是父 agent 的 `delegate` 派活通道：它不碰工作区，
+> 只把子任务交给另一个执行者。子 agent 的工具仍然只有 read/write/edit/bash 四个原语。
 
 ## 快速开始
 
@@ -64,10 +67,10 @@ python src/mini_agent.py "你的任务"    # 单次任务：跑完就退出
 
 实现上有两条路径，都走同一套增量事件：
 
-| 客户端 | 怎么拿流 | 说明 |
-|--------|----------|------|
-| 官方 `anthropic` SDK | `messages.create(stream=True)` | 直接拿原始 SSE 事件 |
-| 内置标准库客户端 | 自己解析 SSE | 同一套协议，不引第三方依赖 |
+| 客户端                 | 怎么拿流                         | 说明                       |
+| ---------------------- | -------------------------------- | -------------------------- |
+| 官方 `anthropic` SDK | `messages.create(stream=True)` | 直接拿原始 SSE 事件        |
+| 内置标准库客户端       | 自己解析 SSE                     | 同一套协议，不引第三方依赖 |
 
 服务端不收 `stream` 参数时（部分兼容网关会返回 400），自动退回一次性调用，
 整轮不会失败。两条路径最后都会把内容拼回**和一次性调用完全一样**的
@@ -99,11 +102,11 @@ pip install -r requirements.txt
 
 支持的键（`INVEST_` 前缀优先，其次兼容标准 Anthropic 变量名）：
 
-| 变量 | 作用 | 默认值 |
-|------|------|--------|
-| `INVEST_ANTHROPIC_BASE_URL` / `ANTHROPIC_BASE_URL` | 兼容网关地址 | 无（不设置则走官方 API） |
-| `INVEST_ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY` | 鉴权 token | 无 |
-| `INVEST_ANTHROPIC_MODEL` / `INVEST_ANTHROPIC_DEFAULT_SONNET_MODEL` | 模型 ID | `claude-sonnet-4-5` |
+| 变量                                                                               | 作用         | 默认值                   |
+| ---------------------------------------------------------------------------------- | ------------ | ------------------------ |
+| `INVEST_ANTHROPIC_BASE_URL` / `ANTHROPIC_BASE_URL`                             | 兼容网关地址 | 无（不设置则走官方 API） |
+| `INVEST_ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY` | 鉴权 token   | 无                       |
+| `INVEST_ANTHROPIC_MODEL` / `INVEST_ANTHROPIC_DEFAULT_SONNET_MODEL`             | 模型 ID      | `claude-sonnet-4-5`    |
 
 ### 客户端
 
@@ -138,18 +141,41 @@ model:                 # 留空 = 继承父 agent 的模型
 `tools` 是**白名单**：不在名单里的工具，模型连 API 都看不到，硬要调也会被拒。
 `model` 可以给这个 agent 单独指定模型。
 
-### 派活
+### 派活（自动，不用手写命令）
 
-```bash
-python src/agent_runner.py sub-agent "调研一下 src/ 的结构，告诉我有哪些模块、分别管什么"
-python src/agent_runner.py --list              # 列出所有 agent 定义
+父 agent 有一个 `delegate` 工具：它的说明里列着所有 agent 的名字和职责。
+主 agent 拿到用户任务后，先判断这件事能不能拆成一个自成一体的子任务、
+以及哪个 agent 的职责明显对得上，然后直接调用：
+
+```json
+delegate(agent="sub-agent", task="调研 src/ 的结构，告诉我有哪些模块、分别管什么")
 ```
+
+不再需要手写 `python src/agent_runner.py <名字> "任务"`，也不用担心
+bash 工具 60 秒默认超时把子 agent 连活一起杀掉（`delegate` 默认等 600 秒，
+可用 `timeout` 参数调）。
 
 派出去的 agent 在**独立进程**里跑，上下文是空的——父 agent 只收到它的结论，
 中间那堆读文件、跑命令的过程不会污染父的上下文。
 
-父 agent 自己也是通过 `bash` 调这个命令，所以**工具数量不变**，
-还是 read/write/edit/bash 四个。
+`math-operations` 会先查看系统提示中的 Skill 索引，读取匹配 Skill 的 `SKILL.md`，
+再按说明调用它的脚本；没有相关 Skill 时则直接处理任务。
+涉及斐波那契数列或高精度整数计算时，它会使用 `fibonacci-bignum` Skill。
+
+**工具边界没有破**：`read/write/edit/bash` 仍是四个原语，也是唯一能碰工作区的工具，
+子 agent 的 `AGENT.md` 白名单只认这四个（写 `delegate` 会直接报错）。
+`delegate` 是父 agent 独占的派活通道，不碰工作区，只把子任务转交给另一个执行者。
+所以受影响的只有父 agent 的工具清单（四个原语 + 一个 delegate）。
+
+主 agent 根据各 agent 的 `description` 做语义匹配，不是硬编码的关键词路由。
+简单问答或关联不明确的任务由主 agent 直接处理；用户点名某个 agent 时按用户说的派。
+
+需要手动跑某个 agent（排查用）：
+
+```bash
+python src/agent_runner.py sub-agent "调研一下 src/ 的结构"
+python src/agent_runner.py --list              # 列出所有 agent 定义
+```
 
 ### 子 agent 也要问用户
 
@@ -159,7 +185,7 @@ python src/agent_runner.py --list              # 列出所有 agent 定义
 
 ```
 父进程                              子进程
-  │  tool_bash 注入 DAYU_CONFIRM_ADDR │
+  │  delegate 起进程，注入 DAYU_CONFIRM_ADDR │
   ├──────────────────────────────────►│
   │                    要执行 write    │
   │◄───────────────────────────────────┤ {"name":"write","input":{...}}
@@ -181,13 +207,13 @@ python src/agent_runner.py --list              # 列出所有 agent 定义
 
 ### 和 skill 有什么区别
 
-| 维度 | Skill（`.fool/skills/`） | Agent（`.fool/agents/`） |
-|---|---|---|
-| 本体 | 文档 + 可执行的 CLI | 一个执行者 |
-| 工具 | 借用调用者的 | **自己的白名单** |
+| 维度   | Skill（`.fool/skills/`） | Agent（`.fool/agents/`）         |
+| ------ | -------------------------- | ---------------------------------- |
+| 本体   | 文档 + 可执行的 CLI        | 一个执行者                         |
+| 工具   | 借用调用者的               | **自己的白名单**             |
 | 提示词 | 使用说明（教调用者怎么用） | **系统提示词**（定义它是谁） |
-| 模型 | 跟调用者一样 | 可以指定 |
-| 怎么用 | 调用者决定何时用 | 派出去独立跑一个循环 |
+| 模型   | 跟调用者一样               | 可以指定                           |
+| 怎么用 | 调用者决定何时用           | 派出去独立跑一个循环               |
 
 skill 是给 agent 的"更顺手的工具"，agent 是"另一个执行者"。
 两者都要靠 `bash` 调，工具数量始终是 4 个。
@@ -268,11 +294,11 @@ python src/memory.py clear --yes
 
 现在有这些：
 
-| 能力 | 住在哪 | 干什么 | 依赖 |
-|------|--------|--------|------|
-| [`fibonacci-bignum`](./.fool/skills/fibonacci-bignum/SKILL.md) | `skills/` | 大整数斐波那契（原 Java 实现的唯一存活形态） | 纯标准库 |
-| [`qiangpiao-12306`](./.fool/skills/qiangpiao-12306/SKILL.md) | `skills/` | 12306 余票查询 / 抢票 | 查询纯标准库；抢票需 selenium |
-| [`sub-agent`](./.fool/agents/sub-agent/AGENT.md) | `agents/` | 被派出去干活的独立 worker（人格 + 工具白名单） | 纯标准库 |
+| 能力                                                            | 住在哪      | 干什么                                         | 依赖                          |
+| --------------------------------------------------------------- | ----------- | ---------------------------------------------- | ----------------------------- |
+| [`fibonacci-bignum`](./.fool/skills/fibonacci-bignum/SKILL.md) | `skills/` | 大整数斐波那契（原 Java 实现的唯一存活形态）   | 纯标准库                      |
+| [`qiangpiao-12306`](./.fool/skills/qiangpiao-12306/SKILL.md)   | `skills/` | 12306 余票查询 / 抢票                          | 查询纯标准库；抢票需 selenium |
+| [`sub-agent`](./.fool/agents/sub-agent/AGENT.md)               | `agents/` | 被派出去干活的独立 worker（人格 + 工具白名单） | 纯标准库                      |
 
 ## 操作确认
 
@@ -294,10 +320,10 @@ python src/memory.py clear --yes
 
 不想一次点一个确认卡片，可以切到「自动允许」：
 
-| 模式 | 行为 |
-|------|------|
-| **每次询问**（默认） | 每次写文件 / 执行命令都问一遍 |
-| **自动允许** | 不问，直接执行；操作照旧记在处理步骤里 |
+| 模式                       | 行为                                   |
+| -------------------------- | -------------------------------------- |
+| **每次询问**（默认） | 每次写文件 / 执行命令都问一遍          |
+| **自动允许**         | 不问，直接执行；操作照旧记在处理步骤里 |
 
 **终端**：`/yes` 切到自动允许，`/ask` 切回来（启动时会显示当前模式）。
 
@@ -352,37 +378,37 @@ python src/web_server.py --port 9000 --no-browser
 
 实现只用标准库，没有 Web 框架、没有前端构建步骤，也没有 CDN 依赖：
 
-| 文件 | 作用 |
-|------|------|
-| `src/web_server.py` | HTTP 服务 + SSE 流式推送 |
-| `web/index.html` · `web/style.css` · `web/app.js` | 原生前端 |
-| `web/yugong.svg` | 标识图：愚公移山（手绘 SVG，无二进制资源） |
-| `web/markdown.js` | 轻量 Markdown 渲染器（无第三方依赖，可被 Node 直接测试） |
-| `run_agent(..., on_event=...)` | 把 agent loop 的每一步转成结构化事件 |
+| 文件                                                      | 作用                                                     |
+| --------------------------------------------------------- | -------------------------------------------------------- |
+| `src/web_server.py`                                     | HTTP 服务 + SSE 流式推送                                 |
+| `web/index.html` · `web/style.css` · `web/app.js` | 原生前端                                                 |
+| `web/yugong.svg`                                        | 标识图：愚公移山（手绘 SVG，无二进制资源）               |
+| `web/markdown.js`                                       | 轻量 Markdown 渲染器（无第三方依赖，可被 Node 直接测试） |
+| `run_agent(..., on_event=...)`                          | 把 agent loop 的每一步转成结构化事件                     |
 
 事件契约：
 
-| 事件 | 何时发 | 载荷 |
-|------|--------|------|
-| `step` | 每轮开始 | `step` |
-| `text_delta` | 流式模式下，模型每吐出一段文字 | `text` |
-| `thinking_delta` | 流式模式下，模型每吐出一段思考 | `text` |
-| `thinking` | 非流式客户端，整块思考 | `text` |
-| `assistant_text` | 非流式客户端，调用工具前的过渡性文字 | `text` |
-| `tool_call` / `tool_result` | 工具调用与结果 | `id` `name` `input` / `output` |
-| `confirm` / `confirm_result` | 要用户点头才能执行 | `id` `name` `input` / `approved` |
-| `tool_denied` | 用户拒绝了这次操作 | `id` `name` |
-| `final` / `error` / `done` | 本轮结束 | `text` / `message` |
+| 事件                             | 何时发                               | 载荷                                     |
+| -------------------------------- | ------------------------------------ | ---------------------------------------- |
+| `step`                         | 每轮开始                             | `step`                                 |
+| `text_delta`                   | 流式模式下，模型每吐出一段文字       | `text`                                 |
+| `thinking_delta`               | 流式模式下，模型每吐出一段思考       | `text`                                 |
+| `thinking`                     | 非流式客户端，整块思考               | `text`                                 |
+| `assistant_text`               | 非流式客户端，调用工具前的过渡性文字 | `text`                                 |
+| `tool_call` / `tool_result`  | 工具调用与结果                       | `id` `name` `input` / `output`   |
+| `confirm` / `confirm_result` | 要用户点头才能执行                   | `id` `name` `input` / `approved` |
+| `tool_denied`                  | 用户拒绝了这次操作                   | `id` `name`                          |
+| `final` / `error` / `done` | 本轮结束                             | `text` / `message`                   |
 
 接口：
 
-| 方法 | 路径 | 作用 |
-|------|------|------|
-| `GET` | `/` | 前端页面 |
-| `GET` | `/api/info` | 模型、工作目录等配置 |
-| `POST` | `/api/chat` | 入参 `{"message", "session_id"}`，返回 `text/event-stream` 事件流 |
-| `POST` | `/api/confirm` | 入参 `{"request_id", "approved"}`，回答一次确认询问 |
-| `POST` | `/api/reset` | 清空某个会话的上下文 |
+| 方法     | 路径             | 作用                                                                  |
+| -------- | ---------------- | --------------------------------------------------------------------- |
+| `GET`  | `/`            | 前端页面                                                              |
+| `GET`  | `/api/info`    | 模型、工作目录等配置                                                  |
+| `POST` | `/api/chat`    | 入参 `{"message", "session_id"}`，返回 `text/event-stream` 事件流 |
+| `POST` | `/api/confirm` | 入参 `{"request_id", "approved"}`，回答一次确认询问                 |
+| `POST` | `/api/reset`   | 清空某个会话的上下文                                                  |
 
 `session_id` 由前端生成并保存在 `localStorage`，刷新页面后仍能继续多轮对话；
 点「清空对话」会同时清掉服务端历史。不同会话之间互不干扰，同一会话的并发请求会串行执行。
@@ -400,16 +426,16 @@ run.cmd                       # Windows：双击即可
 python run.py                 # 跨平台
 ```
 
-| 命令 | 作用 |
-|------|------|
-| `run` | 全套四步，失败会打印原因并返回非 0 退出码 |
-| `run check` | 只做环境自检（Python 版本、`.env`、凭据、依赖） |
-| `run test` | 只跑单元测试（不需要 API key） |
-| `run live` | 只验证真实 API 连通性（发一个最小请求） |
-| `run agent` | 端到端：让真实模型在临时目录里建文件并跑起来 |
-| `run agent "你的任务"` | 端到端，自定义任务（在当前目录执行） |
-| `run chat` | 交互式对话，等价于 `python src/mini_agent.py`（`/exit` 退出） |
-| `run web` | 浏览器对话框，实时显示每个处理步骤（Ctrl-C 退出） |
+| 命令                     | 作用                                                              |
+| ------------------------ | ----------------------------------------------------------------- |
+| `run`                  | 全套四步，失败会打印原因并返回非 0 退出码                         |
+| `run check`            | 只做环境自检（Python 版本、`.env`、凭据、依赖）                 |
+| `run test`             | 只跑单元测试（不需要 API key）                                    |
+| `run live`             | 只验证真实 API 连通性（发一个最小请求）                           |
+| `run agent`            | 端到端：让真实模型在临时目录里建文件并跑起来                      |
+| `run agent "你的任务"` | 端到端，自定义任务（在当前目录执行）                              |
+| `run chat`             | 交互式对话，等价于 `python src/mini_agent.py`（`/exit` 退出） |
+| `run web`              | 浏览器对话框，实时显示每个处理步骤（Ctrl-C 退出）                 |
 
 ```
 ── 结果汇总 ────────────────────────────────────────────────────
@@ -423,12 +449,12 @@ python run.py                 # 跨平台
 
 ## 四个原子工具
 
-| 工具 | 作用 | 关键约束 |
-|------|------|----------|
-| `read` | 读文件，返回带行号的文本 | 大文件用 `offset`/`limit` 分页；路径不得越界 |
-| `write` | 创建或覆盖写文件 | 自动建父目录；路径不得越界 |
-| `edit` | 精确替换一段文本 | `old_text` 必须**唯一**出现，否则报错要求更长上下文 |
-| `bash` | 执行 shell 命令 | 命令白名单 + 路径不得越界 |
+| 工具      | 作用                     | 关键约束                                                    |
+| --------- | ------------------------ | ----------------------------------------------------------- |
+| `read`  | 读文件，返回带行号的文本 | 大文件用 `offset`/`limit` 分页；路径不得越界            |
+| `write` | 创建或覆盖写文件         | 自动建父目录；路径不得越界                                  |
+| `edit`  | 精确替换一段文本         | `old_text` 必须**唯一**出现，否则报错要求更长上下文 |
+| `bash`  | 执行 shell 命令          | 命令白名单 + 路径不得越界                                   |
 
 **为什么 `edit` 要求唯一**：允许多处匹配时模型极易改错地方。强制唯一 = 强制模型先 `read` 看清再动手。报错信息会直接告诉它「请提供更长的上下文」，下一轮它会自己修正。
 
@@ -466,7 +492,8 @@ docker run --rm -it \
 src/mini_agent.py       Agent 核心：四个原子工具 + 沙箱 + Agent Loop + 流式输出 + 操作确认
 src/skills.py           技能发现：扫 .fool/skills/，生成给模型看的索引
 src/agents.py           agent 定义：扫 .fool/agents/，解析人格 + 工具白名单
-src/agent_runner.py      通用启动器：按 agent 定义跑一个独立进程
+src/delegate.py         派活通道：父 agent 的 delegate 工具，起独立进程跑子 agent
+src/agent_runner.py      通用启动器：按 agent 定义跑一个独立进程（手动/被 delegate 调用）
 src/sessions.py         会话持久化：对话历史落盘，重启后接得上
 src/memory.py           长期记忆：跨会话的偏好与项目约定
 src/compress.py         上下文压缩：瘦身旧工具输出 + 成对丢弃旧轮次
@@ -503,7 +530,7 @@ tests/
   sub-agent/            agent 定义：人格 + 工具白名单（AGENT.md）
 ```
 
-实现严格对照 [`agent-design-plan.md`](./agent-design-plan.md) 的代码骨架：
+实现严格对照 [`agent-design-plan.md`](./docs/agent-design-plan.md) 的代码骨架：
 函数名（`tool_read`/`tool_write`/`tool_edit`/`tool_bash`/`run_agent`）、
 常量（`TOOLS`/`TOOL_IMPL`/`SYSTEM_PROMPT`/`MAX_LOOP`/`WORKSPACE`）、
 schema 和系统提示词全部保持原样。
@@ -512,17 +539,18 @@ schema 和系统提示词全部保持原样。
 
 只有几处**必要的**改动，其余逐行对应：
 
-| 改动 | 原因 |
-|------|------|
-| `run_agent(user_input, client=None, verbose=True, history=None, on_event=None, on_text=None, on_confirm=None)` | 注入 `client` 便于离线测试；`history` 支持多轮；`on_event` 把每一步转成结构化事件供网页实时展示；`on_text` 让终端边生成边显示；`on_confirm` 让副作用操作先问过用户 |
-| `from anthropic import Anthropic` 改成 try/except | 没装 SDK 时仍可 import 本模块跑测试，改用内置标准库客户端 |
-| `MODEL`/`BASE_URL`/`AUTH_TOKEN` 从 `.env` 读取 | 原本硬编码 `claude-sonnet-4-5` + 读 `ANTHROPIC_API_KEY`，无法指向兼容网关 |
-| 模型调用改成流式（`create(stream=True)`） | 文档 P0 提到「流式输出」，原示例代码是一次性返回，用户要干等整轮生成完 |
-| 内置标准库客户端自己解析 SSE | 官方 SDK 没装时也要能流式，不能只有装 SDK 才有流式 |
-| 新增 `src/skills.py`：扫描 `.fool/skills/` 生成技能索引 | 文档说「能力扩展靠 bash 调 CLI」，但没说 CLI 从哪来——索引让模型知道有哪些现成技能可用，工具数量不变 |
-| 新增 `src/memory.py`：跨会话长期记忆 | 文档 P2 的「持久化记忆（跨会话）」；记忆写 `.fool/memory.json`，内容每次调模型时拼进 system prompt，agent 用 `bash` 调 `memory.py add` 写入——依然不加工具 |
-| 新增 `.fool/agents/` + `src/agents.py` + `src/agent_runner.py`：agent 定义与通用启动器 | 文档 P2 的「子 Agent」；agent 定义是数据（人格 + 工具白名单 + 模型），启动器是通用机制，加新 agent 只需加一个 `AGENT.md`；父子进程之间一条只监听本机的确认通道（`src/confirm.py`），子 agent 的写文件/执行命令照样逐次问用户 |
-| 新增 `on_confirm` 钩子 | 文档 P1 的「工具调用确认」；写文件 / 执行命令之前先问，拒绝就不执行 |
+| 改动                                                                                                             | 原因                                                                                                                                                                                                                             |
+| ---------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `run_agent(user_input, client=None, verbose=True, history=None, on_event=None, on_text=None, on_confirm=None)` | 注入 `client` 便于离线测试；`history` 支持多轮；`on_event` 把每一步转成结构化事件供网页实时展示；`on_text` 让终端边生成边显示；`on_confirm` 让副作用操作先问过用户                                                     |
+| `from anthropic import Anthropic` 改成 try/except                                                              | 没装 SDK 时仍可 import 本模块跑测试，改用内置标准库客户端                                                                                                                                                                        |
+| `MODEL`/`BASE_URL`/`AUTH_TOKEN` 从 `.env` 读取                                                           | 原本硬编码 `claude-sonnet-4-5` + 读 `ANTHROPIC_API_KEY`，无法指向兼容网关                                                                                                                                                    |
+| 模型调用改成流式（`create(stream=True)`）                                                                      | 文档 P0 提到「流式输出」，原示例代码是一次性返回，用户要干等整轮生成完                                                                                                                                                           |
+| 内置标准库客户端自己解析 SSE                                                                                     | 官方 SDK 没装时也要能流式，不能只有装 SDK 才有流式                                                                                                                                                                               |
+| 新增 `src/skills.py`：扫描 `.fool/skills/` 生成技能索引                                                      | 文档说「能力扩展靠 bash 调 CLI」，但没说 CLI 从哪来——索引让模型知道有哪些现成技能可用，工具数量不变                                                                                                                            |
+| 新增 `src/memory.py`：跨会话长期记忆                                                                           | 文档 P2 的「持久化记忆（跨会话）」；记忆写 `.fool/memory.json`，内容每次调模型时拼进 system prompt，agent 用 `bash` 调 `memory.py add` 写入——依然不加工具                                                                |
+| 新增 `.fool/agents/` + `src/agents.py` + `src/agent_runner.py`：agent 定义与通用启动器                     | 文档 P2 的「子 Agent」；agent 定义是数据（人格 + 工具白名单 + 模型），启动器是通用机制，加新 agent 只需加一个 `AGENT.md`；父子进程之间一条只监听本机的确认通道（`src/confirm.py`），子 agent 的写文件/执行命令照样逐次问用户 |
+| 新增 `src/delegate.py`：父 agent 的 `delegate` 工具                                                       | 派活不再手写 `python src/agent_runner.py <名字> "任务"`。agent 名单和职责放进工具描述，主 agent 按 `description` 语义匹配后直接调用；子 agent 仍在独立进程里跑。四个原语工具不变，delegate 是父 agent 独占的派活通道 |
+| 新增 `on_confirm` 钩子                                                                                         | 文档 P1 的「工具调用确认」；写文件 / 执行命令之前先问，拒绝就不执行                                                                                                                                                              |
 
 另有 4 处是**修 bug**（文档的约束表写了要求，但示例代码没实现或实现错了）：
 
