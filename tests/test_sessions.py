@@ -134,6 +134,86 @@ class SessionStoreTest(unittest.TestCase):
         leftovers = [p.name for p in directory.iterdir() if p.suffix == ".tmp"]
         self.assertEqual(leftovers, [])
 
+    # ── 标题 ─────────────────────────────────────────────
+
+    def test_title_roundtrip_and_kept_on_save(self) -> None:
+        history = [{"role": "user", "content": "第一条消息"}]
+        sessions.save_history(self.root, "t1", history, title="  我的   会话  ")
+        self.assertEqual(sessions.load_meta(self.root, "t1")["title"], "我的 会话")
+
+        # 不带 title 再存一次历史，标题要保留
+        sessions.save_history(self.root, "t1", history + [])
+        self.assertEqual(sessions.load_meta(self.root, "t1")["title"], "我的 会话")
+
+    def test_auto_title_from_first_user_message(self) -> None:
+        history = [
+            {"role": "assistant", "content": [{"type": "text", "text": "先说话"}]},
+            {"role": "user", "content": "帮我算一下斐波那契数列前一千项的和"},
+        ]
+        self.assertEqual(sessions.save_history(self.root, "t2", history), True)
+        # load_meta 给的是"存下来的标题"，没存过就是空串
+        self.assertEqual(sessions.load_meta(self.root, "t2")["title"], "")
+        # 列表展示时才用第一条用户消息兜底
+        self.assertEqual(
+            sessions.list_session_meta(self.root)[0]["title"][:4], "帮我算一"
+        )
+
+    def test_set_title_creates_session_file(self) -> None:
+        title = sessions.set_title(self.root, "fresh", "自定义名字")
+        self.assertEqual(title, "自定义名字")
+        self.assertEqual(sessions.load_meta(self.root, "fresh")["title"], "自定义名字")
+
+    def test_set_empty_title_falls_back_to_auto(self) -> None:
+        sessions.save_history(
+            self.root, "t3", [{"role": "user", "content": "自动标题来源"}]
+        )
+        sessions.set_title(self.root, "t3", "手动")
+        self.assertEqual(sessions.load_meta(self.root, "t3")["title"], "手动")
+        sessions.set_title(self.root, "t3", "   ")
+        self.assertEqual(sessions.load_meta(self.root, "t3")["title"], "")
+
+    def test_clean_title_strips_control_chars_and_limits(self) -> None:
+        self.assertEqual(sessions.clean_title("a\nb\tc"), "a b c")
+        self.assertEqual(sessions.clean_title("x" * 200), "x" * sessions.TITLE_LIMIT)
+        self.assertEqual(sessions.clean_title(None), "")
+
+    def test_subagent_events_roundtrip_and_preserved(self) -> None:
+        events = [
+            {"tool_id": "d1",
+             "event": {"type": "tool_call", "id": "s1", "name": "read",
+                       "input": {"path": "x"}}},
+        ]
+        history = [{"role": "user", "content": "hi"}]
+        sessions.save_history(self.root, "ev1", history, subagent_events=events)
+        self.assertEqual(sessions.load_subagent_events(self.root, "ev1"), events)
+
+        # 再存历史时不传事件，要保留原来的
+        sessions.save_history(self.root, "ev1", history)
+        self.assertEqual(sessions.load_subagent_events(self.root, "ev1"), events)
+
+    def test_subagent_event_output_is_trimmed_and_capped(self) -> None:
+        big = {"tool_id": "d1",
+               "event": {"type": "tool_result", "output": "x" * 5000}}
+        events = [big] * (sessions.MAX_SUBAGENT_EVENTS + 50)
+        sessions.save_history(self.root, "ev2", [], subagent_events=events)
+        loaded = sessions.load_subagent_events(self.root, "ev2")
+        self.assertEqual(len(loaded), sessions.MAX_SUBAGENT_EVENTS)
+        self.assertEqual(
+            len(loaded[0]["event"]["output"]), sessions.EVENT_TEXT_LIMIT
+        )
+
+    def test_list_session_meta_newest_first(self) -> None:
+        import os
+        import time
+
+        sessions.save_history(self.root, "older", [{"role": "user", "content": "旧"}])
+        sessions.save_history(self.root, "newer", [{"role": "user", "content": "新"}])
+        old = time.time() - 100
+        os.utime(self.root / ".fool" / "sessions" / "older.json", (old, old))
+        metas = sessions.list_session_meta(self.root)
+        self.assertEqual([meta["id"] for meta in metas], ["newer", "older"])
+        self.assertEqual(metas[0]["title"], "新")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

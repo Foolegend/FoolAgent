@@ -10,9 +10,13 @@
 接口：
     GET  /               前端页面（web/index.html）
     GET  /api/info       模型、工作目录等配置信息
+    GET  /api/sessions   会话列表（id / 标题 / 更新时间 / 消息条数）
+    GET  /api/history?session_id=...  读某个会话的历史
     POST /api/chat       提问；用 SSE 逐步推送 agent 的每个处理步骤
     POST /api/confirm    回答"要不要执行这次操作"的询问
     POST /api/reset      清空某个会话的上下文
+    POST /api/session/title   给会话改名（空标题 = 恢复自动命名）
+    POST /api/session/delete  删除会话（支持批量）
 
 安全提示：这个服务把拥有文件读写 / 命令执行能力的 agent 暴露成了 HTTP 接口，
 默认只绑定 127.0.0.1。不要在没有额外鉴权和隔离的情况下改成 0.0.0.0。
@@ -30,7 +34,7 @@ import webbrowser
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 # 直接运行（python src/web_server.py）和从 run.py 导入（src 已加入 sys.path）都能工作
 try:
@@ -90,6 +94,10 @@ class Session:
     def __init__(self) -> None:
         self.history: list = []
         self.lock = threading.Lock()
+        # 会话标题：空串表示还没起名，落盘时用第一条用户消息自动生成
+        self.title: str = ""
+        # 子 agent 的过程事件（按父工具调用 id 归类），只用于刷新后回放
+        self.subagent_events: list = []
         # 操作权限模式：
         #   ask  每次写文件/执行命令都要用户点允许
         #   auto 自动放行，不问
@@ -110,6 +118,10 @@ def get_session(session_id: str) -> Session:
         if session is None:
             session = Session()
             session.history = sessions.load_history(mini_agent.WORKSPACE, session_id)
+            session.title = sessions.load_meta(mini_agent.WORKSPACE, session_id)["title"]
+            session.subagent_events = sessions.load_subagent_events(
+                mini_agent.WORKSPACE, session_id
+            )
         _sessions[session_id] = session
         while len(_sessions) > MAX_SESSIONS:
             _sessions.popitem(last=False)
@@ -117,8 +129,18 @@ def get_session(session_id: str) -> Session:
 
 
 def save_session(session_id: str, session: Session) -> None:
-    """把会话历史写到磁盘。写失败不影响本轮对话，只是下次接不上。"""
-    sessions.save_history(mini_agent.WORKSPACE, session_id, session.history)
+    """把会话历史写到磁盘。写失败不影响本轮对话，只是下次接不上。
+
+    还没起名（新会话第一次提问）就用第一条用户消息生成标题，
+    这样侧边栏里看到的不是一串随机 id。
+    """
+    if not session.title:
+        session.title = sessions.make_title(session.history)
+    sessions.save_history(
+        mini_agent.WORKSPACE, session_id, session.history,
+        title=session.title,
+        subagent_events=session.subagent_events,
+    )
 
 
 def reset_session(session_id: str) -> None:
@@ -282,6 +304,27 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                 "has_credentials": bool(mini_agent.AUTH_TOKEN),
                 "max_loop": mini_agent.MAX_LOOP,
             })
+        elif path == "/api/sessions":
+            # 侧边栏的会话列表：id + 标题 + 更新时间 + 消息条数
+            self.send_json(200, {
+                "sessions": sessions.list_session_meta(mini_agent.WORKSPACE),
+            })
+        elif path == "/api/history":
+            query = parse_qs(urlsplit(self.path).query)
+            session_id = (query.get("session_id") or [""])[0].strip()
+            if not sessions.is_valid_id(session_id):
+                self.send_json(400, {"error": "session_id 不合法"})
+                return
+            history = sessions.load_history(mini_agent.WORKSPACE, session_id)
+            meta = sessions.load_meta(mini_agent.WORKSPACE, session_id)
+            self.send_json(200, {
+                "session_id": session_id,
+                "title": meta["title"] or sessions.make_title(history),
+                "messages": history,
+                "subagent_events": sessions.load_subagent_events(
+                    mini_agent.WORKSPACE, session_id
+                ),
+            })
         else:
             self.send_json(404, {"error": "未找到"})
 
@@ -304,6 +347,10 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             self.handle_confirm()
         elif path == "/api/reset":
             self.handle_reset()
+        elif path == "/api/session/title":
+            self.handle_session_title()
+        elif path == "/api/session/delete":
+            self.handle_session_delete()
         else:
             self.send_json(404, {"error": "未找到"})
 
@@ -331,6 +378,54 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         if sessions.is_valid_id(session_id):
             reset_session(session_id)
         self.send_json(200, {"ok": True})
+
+    def handle_session_title(self) -> None:
+        """给会话改名；标题为空表示恢复自动命名。"""
+        try:
+            payload = self._json_body()
+        except ValueError as exc:
+            self.send_json(400, {"error": str(exc)})
+            return
+
+        session_id = str(payload.get("session_id") or "").strip()
+        if not sessions.is_valid_id(session_id):
+            self.send_json(400, {"error": "session_id 不合法"})
+            return
+
+        title = sessions.clean_title(payload.get("title"))
+        if not title:
+            history = sessions.load_history(mini_agent.WORKSPACE, session_id)
+            title = sessions.make_title(history)
+        title = sessions.set_title(mini_agent.WORKSPACE, session_id, title)
+
+        # 内存里的会话跟着改，别等下次加载又变回旧名字
+        with _sessions_lock:
+            session = _sessions.get(session_id)
+            if session is not None:
+                session.title = title
+        self.send_json(200, {"ok": True, "title": title})
+
+    def handle_session_delete(self) -> None:
+        """删除一个或多个会话：内存和磁盘一起清掉。"""
+        try:
+            payload = self._json_body()
+        except ValueError as exc:
+            self.send_json(400, {"error": str(exc)})
+            return
+
+        raw_ids = payload.get("session_ids")
+        if not isinstance(raw_ids, list):
+            self.send_json(400, {"error": "session_ids 必须是数组"})
+            return
+
+        deleted = []
+        for raw in raw_ids[:200]:
+            session_id = str(raw or "").strip()
+            if not sessions.is_valid_id(session_id):
+                continue
+            reset_session(session_id)
+            deleted.append(session_id)
+        self.send_json(200, {"ok": True, "deleted": deleted})
 
     def handle_chat(self) -> None:
         try:
@@ -365,12 +460,33 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         # 确认卡片由 ConfirmServer 的线程回调过来。两条 SSE 帧不能交错，加锁。
         emit_lock = threading.Lock()
 
+        def record(event: dict) -> None:
+            """把子 agent 的过程事件记下来，刷新页面后还能回放。
+
+            主 agent 的工具调用本来就在 history 里；子 agent 的每一步
+            只走 SSE，不记的话重启/刷新后就丢了。
+            """
+            if event.get("type") != "subagent_event":
+                return
+            tool_id = str(event.get("id") or "")
+            payload_event = event.get("event")
+            if not tool_id or not isinstance(payload_event, dict):
+                return
+            session.subagent_events.append({
+                "tool_id": tool_id,
+                "event": sessions.trim_event(payload_event),
+            })
+            overflow = len(session.subagent_events) - sessions.MAX_SUBAGENT_EVENTS
+            if overflow > 0:
+                del session.subagent_events[:overflow]
+
         def emit(event: dict) -> None:
             """把 run_agent 的进度事件写成一条 SSE。
 
             浏览器断开时 write/flush 会抛 BrokenPipe，转成 ClientDisconnected
             一路抛回 run_agent，让本轮尽快停止。
             """
+            record(event)
             data = json.dumps(event, ensure_ascii=False, default=str)
             with emit_lock:
                 try:
@@ -395,7 +511,11 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         with session.lock:
             snapshot = len(session.history)
             try:
-                emit({"type": "session", "session_id": session_id})
+                emit({
+                    "type": "session",
+                    "session_id": session_id,
+                    "title": session.title,
+                })
                 reply = mini_agent.run_agent(
                     message,
                     client=getattr(self.server, "agent_client", None),

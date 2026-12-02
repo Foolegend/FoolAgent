@@ -207,6 +207,93 @@ class WebAppRenderTest(unittest.TestCase):
         self.assertIn("每次询问", state["modeLabel"])
         self.assertFalse(state["modeAuto"])
 
+    # ── 历史回放 ─────────────────────────────────────────────
+
+    def render_history(self, history, subagent_events=None):
+        payload: Dict[str, Any] = {"history": history}
+        if subagent_events is not None:
+            payload["subagent_events"] = subagent_events
+        result = subprocess.run(
+            [NODE, str(HARNESS), str(APP_JS), json.dumps(payload, ensure_ascii=False)],
+            capture_output=True,
+            timeout=20,
+        )
+        self.assertEqual(
+            result.returncode, 0, result.stderr.decode("utf-8", "replace")
+        )
+        return json.loads(result.stdout.decode("utf-8"))
+
+    @staticmethod
+    def _simple_history(tool_name: str = "read", tool_id: str = "t1"):
+        return [
+            {"role": "user", "content": "读一下 a.txt"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": tool_id, "name": tool_name,
+                     "input": {"path": "a.txt", "agent": "sub-agent", "task": "调研"}},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": tool_id, "content": "hello"},
+                ],
+            },
+            {"role": "assistant", "content": [{"type": "text", "text": "读完了"}]},
+        ]
+
+    def test_history_replay_renders_foldable_steps_with_results(self) -> None:
+        state = self.render_history(self._simple_history())
+        self.assertEqual(state["users"], 1)
+        self.assertEqual(state["traces"], 1)
+        self.assertEqual(state["traceHidden"], [False])
+        self.assertEqual(state["tools"][0]["tag"], "DETAILS")
+        self.assertIn("读完了", "".join(state["answers"]))
+
+    def test_history_replay_keeps_step_numbering(self) -> None:
+        state = self.render_history(self._simple_history())
+        # 工具一步 + 最终回答一步
+        self.assertEqual(state["steps"], 2)
+        self.assertEqual(state["stepLabels"], ["第 1 步", "第 2 步"])
+        self.assertEqual(state["traceCounts"], ["2 步"])
+
+    def test_history_replay_shows_tool_results(self) -> None:
+        state = self.render_history(self._simple_history())
+        self.assertEqual(len(state["toolResults"]), 1)
+        self.assertIn("查看结果", state["toolResults"][0]["summary"])
+        self.assertIn("hello", state["toolResults"][0]["text"])
+
+    def test_history_replay_includes_thinking(self) -> None:
+        history = [
+            {"role": "user", "content": "想一想"},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "先看看工作目录再回答"},
+                {"type": "text", "text": "好了"},
+            ]},
+        ]
+        state = self.render_history(history)
+        self.assertEqual(len(state["thinking"]), 1)
+        self.assertIn("模型思考", state["thinking"][0])
+        self.assertIn("先看看工作目录", state["thinking"][0])
+        self.assertIn("好了", "".join(state["answers"]))
+
+    def test_history_replay_includes_subagent_steps(self) -> None:
+        history = self._simple_history(tool_name="delegate", tool_id="d1")
+        subagent_events = [
+            {"tool_id": "d1", "event": {"type": "tool_call", "id": "s1",
+                                        "name": "read", "input": {"path": "x"}}},
+            {"tool_id": "d1", "event": {"type": "tool_result", "id": "s1",
+                                        "name": "read", "output": "abc"}},
+            {"tool_id": "d1", "event": {"type": "tool_denied", "id": "s2",
+                                        "name": "bash"}},
+        ]
+        state = self.render_history(history, subagent_events)
+        self.assertEqual(len(state["subTools"]), 1)
+        self.assertEqual(state["subTools"][0]["status"], "完成")
+        self.assertIn("abc", state["subTools"][0]["out"])
+        self.assertTrue(any("bash" in note for note in state["subNotes"]))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

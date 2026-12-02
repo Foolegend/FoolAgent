@@ -173,7 +173,7 @@ const fakeWindow = {
 let source = fs.readFileSync(appPath, "utf8");
 const patched = source.replace(
   /\}\)\(\);\s*$/,
-  "window.__test = { handleEvent, createAssistantTurn };\n})();"
+  "window.__test = { handleEvent, createAssistantTurn, renderHistory };\n})();"
 );
 if (patched === source) {
   console.error("注入失败：没找到 app.js 结尾的 })();");
@@ -193,6 +193,47 @@ const fakeFetch = () => Promise.resolve({
 
 const factory = new Function("window", "document", "localStorage", "fetch", patched);
 factory(fakeWindow, document, localStorage, fakeFetch);
+
+// ── 历史回放模式：{history: [...]} 直接渲染历史，不走流式 ──────────
+if (!Array.isArray(events) && events && Array.isArray(events.history)) {
+  const messagesEl = document.registry.messages;
+  messagesEl.innerHTML = "";
+  fakeWindow.__test.renderHistory(
+    events.history,
+    Array.isArray(events.subagent_events) ? events.subagent_events : []
+  );
+  const traces = messagesEl.querySelectorAll(".trace");
+  process.stdout.write(JSON.stringify({
+    users: messagesEl.querySelectorAll(".msg.user").length,
+    assistants: messagesEl.querySelectorAll(".msg.assistant").length,
+    traces: traces.length,
+    traceHidden: traces.map((t) => t.hidden === true),
+    traceCounts: traces.map(
+      (t) => (t.querySelector(".trace-count") || { textContent: "" }).textContent
+    ),
+    steps: messagesEl.querySelectorAll(".step").length,
+    stepLabels: messagesEl.querySelectorAll(".step-label").map((n) => n.textContent),
+    subTools: messagesEl.querySelectorAll(".sub-tool").map((t) => ({
+      status: (t.querySelector(".tool-status") || { textContent: "" }).textContent,
+      out: (t.querySelector(".sub-tool-out") || { textContent: "" }).textContent,
+    })),
+    subNotes: messagesEl.querySelectorAll(".sub-tool-note").map((n) => n.textContent),
+    tools: messagesEl.querySelectorAll(".tool").map((t) => ({
+      tag: t.tagName,
+      label: (t.querySelector(".tool-label") || { textContent: "" }).textContent,
+      name: (t.querySelector(".tool-name") || { textContent: "" }).textContent,
+      status: (t.querySelector(".tool-status") || { textContent: "" }).textContent,
+      out: (t.querySelector(".tool-out") || { textContent: "" }).textContent,
+    })),
+    answers: messagesEl.querySelectorAll(".answer").map((a) => a.textContent),
+    thinking: messagesEl.querySelectorAll(".item.think").map((n) => n.textContent),
+    toolResults: messagesEl.querySelectorAll(".tool-result").map((d) => ({
+      summary: (d.querySelector("summary") || { textContent: "" }).textContent,
+      text: (d.querySelector("pre") || { textContent: "" }).textContent,
+    })),
+  }));
+  process.exit(0);
+}
 
 // ── 跑事件并收集界面状态 ───────────────────────────────────
 

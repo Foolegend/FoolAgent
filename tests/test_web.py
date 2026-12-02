@@ -286,6 +286,76 @@ class WebServerTest(unittest.TestCase):
         self.assertEqual([m["role"] for m in third_call["messages"]], ["user"])
         self.assertEqual(third_call["messages"][0]["content"], "重置后")
 
+    def test_sessions_list_and_rename(self) -> None:
+        self.stream_chat("你好，帮我看看 a.txt", session_id="list-test")
+
+        status, _, body = self.get("/api/sessions")
+        self.assertEqual(status, 200)
+        listed = json.loads(body)["sessions"]
+        entry = next(item for item in listed if item["id"] == "list-test")
+        self.assertIn("你好", entry["title"])
+        self.assertGreater(entry["message_count"], 0)
+
+        status, payload = self.post_json(
+            "/api/session/title",
+            {"session_id": "list-test", "title": "  改过的名字  "},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["title"], "改过的名字")
+
+        _, _, body = self.get("/api/sessions")
+        entry = next(
+            item
+            for item in json.loads(body)["sessions"]
+            if item["id"] == "list-test"
+        )
+        self.assertEqual(entry["title"], "改过的名字")
+
+    def test_history_endpoint_replays_messages(self) -> None:
+        self.stream_chat("读一下 a.txt", session_id="hist-test")
+        status, content_type, body = self.get("/api/history?session_id=hist-test")
+        self.assertEqual(status, 200)
+        self.assertIn("application/json", content_type)
+        payload = json.loads(body)
+        self.assertEqual(payload["session_id"], "hist-test")
+        users = [message for message in payload["messages"] if message["role"] == "user"]
+        self.assertEqual(users[0]["content"], "读一下 a.txt")
+        self.assertTrue(payload["title"])
+        self.assertIsInstance(payload["subagent_events"], list)
+
+    def test_history_rejects_bad_session_id(self) -> None:
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.get("/api/history?session_id=evil/../x")
+        self.assertEqual(caught.exception.code, 400)
+
+    def test_session_title_rejects_bad_id(self) -> None:
+        status, _ = self.post_json(
+            "/api/session/title", {"session_id": "../evil", "title": "x"}
+        )
+        self.assertEqual(status, 400)
+
+    def test_delete_sessions_batch(self) -> None:
+        self.stream_chat("第一句", session_id="del-a")
+        self.stream_chat("第二句", session_id="del-b")
+
+        status, payload = self.post_json(
+            "/api/session/delete", {"session_ids": ["del-a", "del-b"]}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(sorted(payload["deleted"]), ["del-a", "del-b"])
+
+        _, _, body = self.get("/api/sessions")
+        ids = [item["id"] for item in json.loads(body)["sessions"]]
+        self.assertNotIn("del-a", ids)
+        self.assertNotIn("del-b", ids)
+        self.assertFalse(
+            (self.root / ".fool" / "sessions" / "del-a.json").exists()
+        )
+
+    def test_delete_rejects_non_list(self) -> None:
+        status, _ = self.post_json("/api/session/delete", {"session_ids": "x"})
+        self.assertEqual(status, 400)
+
     def test_history_survives_server_restart(self) -> None:
         """重启服务后，拿着同一个 session_id 还能接着之前的对话。"""
         self.stream_chat("重启前的话", session_id="persisted")

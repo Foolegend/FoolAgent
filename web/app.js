@@ -13,10 +13,20 @@
   const modelLine = document.getElementById("model-line");
   const workspaceEl = document.getElementById("workspace");
   const modeEl = document.getElementById("mode");
+  const sidebarEl = document.getElementById("sidebar");
+  const sessionListEl = document.getElementById("session-list");
+  const newSessionBtn = document.getElementById("new-session");
+  const sidebarToggleBtn = document.getElementById("sidebar-toggle");
+  const sortBtn = document.getElementById("session-sort");
+  const manageBtn = document.getElementById("session-manage");
+  const bulkBar = document.getElementById("session-bulk");
+  const bulkDeleteBtn = document.getElementById("session-delete-selected");
+  const selectAllBox = document.getElementById("session-select-all");
 
   const EMPTY_TEMPLATE = messagesEl.innerHTML;
   const SESSION_KEY = "dayu.session";
   const MODE_KEY = "dayu.mode";
+  const SORT_KEY = "dayu.sort";
   const MAX_STEP_LABEL = 999;
 
   // 操作权限模式：ask = 每次写文件/执行命令都要点允许；auto = 自动放行
@@ -38,6 +48,12 @@
     controller: null,
     sessionId: readSession(),
     mode: readMode(),
+    sessions: [],
+    sort: readSort(),
+    managing: false,
+    selected: new Set(),
+    // 正在后台跑的那一轮：切走会话时不打断它，切回来还能接着看
+    running: null,
   };
 
   // ── 会话 id ────────────────────────────────────────────
@@ -57,6 +73,629 @@
     } catch {
       /* 隐私模式下 localStorage 不可用，忽略 */
     }
+  }
+
+  // ── 会话列表 ───────────────────────────────────────────
+  function readSort() {
+    try {
+      return localStorage.getItem(SORT_KEY) === "name" ? "name" : "time";
+    } catch {
+      return "time";
+    }
+  }
+
+  function saveSort(value) {
+    try {
+      localStorage.setItem(SORT_KEY, value);
+    } catch {
+      /* 隐私模式下 localStorage 不可用，忽略 */
+    }
+  }
+
+  function newSessionId() {
+    try {
+      if (window.crypto && typeof crypto.randomUUID === "function") {
+        return crypto.randomUUID().replace(/-/g, "");
+      }
+    } catch {
+      /* 老浏览器没有 randomUUID，走下面的兜底 */
+    }
+    return Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+  }
+
+  async function getJSON(url) {
+    const response = await fetch(url);
+    if (!response.ok) {
+      let detail = `HTTP ${response.status}`;
+      try {
+        const data = await response.json();
+        if (data && data.error) detail += `：${data.error}`;
+      } catch {
+        /* 非 JSON 错误体，保留状态码 */
+      }
+      throw new Error(detail);
+    }
+    return response.json();
+  }
+
+  async function postJSON(url, body) {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return response.json();
+  }
+
+  async function refreshSessions() {
+    try {
+      const data = await getJSON("/api/sessions");
+      state.sessions = Array.isArray(data.sessions) ? data.sessions : [];
+    } catch (err) {
+      console.warn("读取会话列表失败：", err);
+      return;
+    }
+    renderSessionList();
+  }
+
+  /** 会话列表当前该显示的条目（含还没落盘的新会话），按当前排序规则排好。 */
+  function visibleSessions() {
+    const items = state.sessions.slice();
+    // 刚建好、还没落盘的会话先占个位置，第一次提问后才出现在磁盘上
+    if (state.sessionId && !items.some((item) => item.id === state.sessionId)) {
+      items.unshift({ id: state.sessionId, title: "新会话", pending: true });
+    }
+    if (state.sort === "name") {
+      items.sort((a, b) => (a.title || "").localeCompare(b.title || "", "zh-CN"));
+    }
+    return items;
+  }
+
+  function titleOf(id) {
+    const found = state.sessions.find((item) => item.id === id);
+    return found && found.title ? found.title : id;
+  }
+
+  function renderSessionList() {
+    if (!sessionListEl) return;
+    // 正在改名时别重绘，否则输入框会被刷掉
+    if (sessionListEl.querySelector(".session-edit")) return;
+    sessionListEl.innerHTML = "";
+
+    const items = visibleSessions();
+    if (items.length === 0) {
+      const hint = el("div", "session-empty");
+      hint.textContent = "还没有会话";
+      sessionListEl.appendChild(hint);
+      updateBulkBar();
+      return;
+    }
+
+    const runningId = state.running ? state.running.id : "";
+    for (const item of items) {
+      const row = el("div", "session-item");
+      row.dataset.id = item.id;
+      row.title = item.title || "未命名会话";
+      if (item.id === state.sessionId) row.classList.add("active");
+      if (item.id === runningId) row.classList.add("running");
+      if (state.managing && state.selected.has(item.id)) row.classList.add("selected");
+
+      if (state.managing) {
+        const check = el("input", "session-check");
+        check.type = "checkbox";
+        check.checked = state.selected.has(item.id);
+        check.disabled = item.id === runningId;
+        check.addEventListener("change", () => {
+          if (check.checked) state.selected.add(item.id);
+          else state.selected.delete(item.id);
+          row.classList.toggle("selected", check.checked);
+          updateBulkBar();
+        });
+        row.appendChild(check);
+      }
+
+      const title = el("span", "session-title");
+      title.textContent = item.title || "未命名会话";
+      row.appendChild(title);
+
+      if (!state.managing) {
+        const rename = el("button", "session-rename");
+        rename.type = "button";
+        rename.title = "重命名";
+        rename.textContent = "✎";
+        rename.addEventListener("click", (event) => {
+          event.stopPropagation();
+          startRename(row, item);
+        });
+
+        const remove = el("button", "session-delete");
+        remove.type = "button";
+        remove.title = item.id === runningId ? "任务运行中，结束后才能删除" : "删除会话";
+        remove.textContent = "🗑";
+        remove.disabled = item.id === runningId;
+        remove.addEventListener("click", (event) => {
+          event.stopPropagation();
+          deleteSessions([item.id]);
+        });
+
+        row.append(rename, remove);
+      }
+
+      row.addEventListener("click", (event) => {
+        if (event.target.closest("button, input, .session-edit")) return;
+        if (state.managing) {
+          if (state.selected.has(item.id)) state.selected.delete(item.id);
+          else state.selected.add(item.id);
+          renderSessionList();
+          updateBulkBar();
+          return;
+        }
+        switchSession(item.id);
+      });
+      sessionListEl.appendChild(row);
+    }
+    updateBulkBar();
+  }
+
+  function renderSortButton() {
+    if (!sortBtn) return;
+    sortBtn.title = state.sort === "name" ? "排序：名称" : "排序：最近更新";
+    sortBtn.classList.toggle("active", state.sort === "name");
+  }
+
+  function toggleSort() {
+    state.sort = state.sort === "name" ? "time" : "name";
+    saveSort(state.sort);
+    renderSortButton();
+    renderSessionList();
+  }
+
+  function toggleManage() {
+    state.managing = !state.managing;
+    state.selected.clear();
+    if (manageBtn) {
+      manageBtn.textContent = state.managing ? "完成" : "管理";
+      manageBtn.classList.toggle("active", state.managing);
+    }
+    renderSessionList();
+    updateBulkBar();
+  }
+
+  function updateBulkBar() {
+    if (!bulkBar) return;
+    bulkBar.hidden = !state.managing;
+    if (!state.managing) return;
+
+    const runningId = state.running ? state.running.id : "";
+    const items = visibleSessions();
+    const ids = items.map((item) => item.id);
+    for (const id of [...state.selected]) {
+      if (!ids.includes(id) || id === runningId) state.selected.delete(id);
+    }
+
+    const selectable = ids.filter((id) => id !== runningId);
+    const count = state.selected.size;
+    if (bulkDeleteBtn) {
+      bulkDeleteBtn.disabled = count === 0;
+      bulkDeleteBtn.textContent = count > 0 ? `删除所选（${count}）` : "删除所选";
+    }
+    if (selectAllBox) {
+      selectAllBox.checked =
+        selectable.length > 0 && selectable.every((id) => state.selected.has(id));
+      selectAllBox.indeterminate = count > 0 && !selectAllBox.checked;
+    }
+  }
+
+  function toggleSelectAll() {
+    if (!selectAllBox) return;
+    const runningId = state.running ? state.running.id : "";
+    state.selected.clear();
+    if (selectAllBox.checked) {
+      for (const item of visibleSessions()) {
+        if (item.id !== runningId) state.selected.add(item.id);
+      }
+    }
+    renderSessionList();
+  }
+
+  async function deleteSessions(ids) {
+    const runningId = state.running ? state.running.id : "";
+    const targets = ids.filter((id) => id && id !== runningId);
+    if (targets.length === 0) return;
+
+    const message =
+      targets.length === 1
+        ? `删除会话「${titleOf(targets[0])}」？`
+        : `删除选中的 ${targets.length} 个会话？`;
+    if (typeof window.confirm === "function" && !window.confirm(message)) return;
+
+    try {
+      await postJSON("/api/session/delete", { session_ids: targets });
+    } catch (err) {
+      console.warn("删除会话失败：", err);
+      return;
+    }
+
+    const gone = new Set(targets);
+    state.sessions = state.sessions.filter((item) => !gone.has(item.id));
+    for (const id of targets) state.selected.delete(id);
+
+    if (gone.has(state.sessionId)) {
+      saveSession(newSessionId());
+      messagesEl.innerHTML = EMPTY_TEMPLATE;
+      setStatus("idle", "空闲");
+    }
+    renderSessionList();
+    refreshSessions();
+  }
+
+  /** 行内改名：Enter / 失焦保存，Esc 取消。 */
+  function startRename(row, item) {
+    if (row.querySelector(".session-edit")) return;
+    const titleEl = row.querySelector(".session-title");
+    if (!titleEl) return;
+
+    const input = el("input", "session-edit");
+    input.type = "text";
+    input.maxLength = 60;
+    input.value = item.title || "";
+    let done = false;
+
+    const finish = async (commit) => {
+      if (done) return;
+      done = true;
+      const value = input.value.trim();
+      input.replaceWith(titleEl);
+      if (!commit) return;
+
+      titleEl.textContent = value || item.title || "未命名会话";
+      try {
+        const data = await postJSON("/api/session/title", {
+          session_id: item.id,
+          title: value,
+        });
+        item.title = data.title || value || item.title;
+        titleEl.textContent = item.title;
+        row.title = item.title;
+      } catch (err) {
+        console.warn("重命名失败：", err);
+      }
+      refreshSessions();
+    };
+
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        finish(true);
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        finish(false);
+      }
+    });
+    input.addEventListener("blur", () => finish(true));
+
+    titleEl.replaceWith(input);
+    input.focus();
+    input.select();
+  }
+
+  async function switchSession(id) {
+    if (!id) return;
+    closeSidebar();
+    if (id === state.sessionId) return;
+
+    // 切走不打断后台任务：请求继续跑，跑完会落盘，切回来还能看到结果。
+    saveSession(id);
+    renderSessionList();
+
+    // 切回正在跑的那个会话：把实时画面直接挂回来，别去读盘（盘上还没有这一轮）
+    if (state.running && state.running.id === id) {
+      messagesEl.innerHTML = "";
+      if (state.running.userRow) messagesEl.appendChild(state.running.userRow);
+      messagesEl.appendChild(state.running.turn.root);
+      scrollToBottom(true);
+      return;
+    }
+    await loadHistory(id);
+  }
+
+  function startNewSession() {
+    // 正在跑的任务留在后台，切回对应会话还能接着看
+    saveSession(newSessionId());
+    messagesEl.innerHTML = EMPTY_TEMPLATE;
+    setStatus(state.busy ? "running" : "idle", state.busy ? "处理中" : "空闲");
+    renderSessionList();
+    refreshSessions();
+    closeSidebar();
+    inputEl.focus();
+  }
+
+  async function loadHistory(id) {
+    messagesEl.innerHTML = "";
+    try {
+      const data = await getJSON(
+        `/api/history?session_id=${encodeURIComponent(id)}`
+      );
+      renderHistory(
+        Array.isArray(data.messages) ? data.messages : [],
+        Array.isArray(data.subagent_events) ? data.subagent_events : []
+      );
+    } catch (err) {
+      console.warn("读取会话历史失败：", err);
+    }
+    if (!messagesEl.querySelector(".msg")) {
+      messagesEl.innerHTML = EMPTY_TEMPLATE;
+    }
+    scrollToBottom(true);
+  }
+
+  function messageText(content) {
+    if (typeof content === "string") return content;
+    if (Array.isArray(content)) {
+      return content
+        .filter((block) => block && block.type === "text")
+        .map((block) => block.text || "")
+        .join("\n");
+    }
+    return "";
+  }
+
+  /** 从 tool_result 的 content 里取纯文本。 */
+  function toolResultText(content) {
+    if (typeof content === "string") return content;
+    if (Array.isArray(content)) {
+      return content
+        .filter((block) => block && block.type === "text")
+        .map((block) => block.text || "")
+        .join("\n");
+    }
+    return "";
+  }
+
+  /** 处理步骤标题行可折叠：实时视图和历史回放共用。 */
+  function attachTraceToggle(trace, head) {
+    head.addEventListener("click", () => {
+      trace.classList.toggle("collapsed");
+    });
+  }
+
+  /** 模型思考块：默认收起，点开看全文。实时视图和历史回放共用。 */
+  function renderThinkingBlock(text) {
+    const wrap = el("div", "item think");
+    const details = el("details");
+    const summary = el("summary");
+    summary.textContent = `模型思考（${String(text).length} 字符）`;
+    const body = el("div", "item-body");
+    body.textContent = text;
+    details.append(summary, body);
+    wrap.appendChild(details);
+    return wrap;
+  }
+
+  /** 旧会话的历史渲染：按「提问 → 模型轮次」切分，恢复第 1 步 / 第 2 步的编号。 */
+  function renderHistory(messages, subagentEvents) {
+    // 工具结果在后续的 user 消息里，先建索引，画卡片时才能带上结果
+    const results = new Map();
+    for (const message of messages) {
+      if (!message || message.role !== "user" || !Array.isArray(message.content)) {
+        continue;
+      }
+      for (const block of message.content) {
+        if (block && block.type === "tool_result" && block.tool_use_id) {
+          results.set(block.tool_use_id, toolResultText(block.content));
+        }
+      }
+    }
+
+    // 子 agent 的过程事件按父工具调用 id 归类
+    const subagentByTool = new Map();
+    for (const item of subagentEvents) {
+      if (!item || typeof item.tool_id !== "string") continue;
+      if (!subagentByTool.has(item.tool_id)) subagentByTool.set(item.tool_id, []);
+      subagentByTool.get(item.tool_id).push(item.event || {});
+    }
+
+    // 一条带正文的 user 消息 = 新一轮提问；之后的 assistant / tool_result 都属于它
+    const turns = [];
+    for (const message of messages) {
+      if (!message || typeof message !== "object") continue;
+      if (message.role === "user") {
+        const text = messageText(message.content);
+        if (text) {
+          turns.push({ question: text, parts: [] });
+        } else if (turns.length > 0) {
+          turns[turns.length - 1].parts.push(message);
+        }
+      } else if (message.role === "assistant" && turns.length > 0) {
+        turns[turns.length - 1].parts.push(message);
+      }
+    }
+
+    for (const turn of turns) {
+      if (turn.question) addUserMessage(turn.question);
+      renderHistoryTurn(turn.parts, results, subagentByTool);
+    }
+  }
+
+  /** 一轮里的每个 assistant 消息就是一步，和实时视图的编号保持一致。 */
+  function renderHistoryTurn(parts, results, subagentByTool) {
+    const assistants = parts.filter((message) => message.role === "assistant");
+    if (assistants.length === 0) return;
+
+    const row = el("div", "msg assistant");
+    const avatar = el("div", "avatar");
+    avatar.textContent = "F";
+    avatar.setAttribute("aria-hidden", "true");
+    const body = el("div", "content");
+
+    const trace = el("div", "trace");
+    const head = el("div", "trace-head");
+    const title = el("span");
+    title.textContent = "处理步骤";
+    const count = el("span", "trace-count");
+    count.textContent = `${assistants.length} 步`;
+    head.append(title, count);
+    attachTraceToggle(trace, head);
+
+    const steps = el("div", "steps");
+    const answerParts = [];
+
+    assistants.forEach((message, index) => {
+      const blocks = Array.isArray(message.content) ? message.content : [];
+      const hasTools = blocks.some((block) => block && block.type === "tool_use");
+
+      const stepBox = el("div", "step");
+      const stepHead = el("div", "step-head");
+      const stepIndex = el("span", "step-index");
+      stepIndex.textContent = Math.min(index + 1, MAX_STEP_LABEL);
+      const stepLabel = el("span", "step-label");
+      stepLabel.textContent = `第 ${index + 1} 步`;
+      const stepState = el("span", "step-state");
+      stepState.textContent = "完成";
+      stepHead.append(stepIndex, stepLabel, stepState);
+
+      const items = el("div", "step-items");
+      for (const block of blocks) {
+        if (!block || typeof block !== "object") continue;
+        if (block.type === "thinking" && block.thinking) {
+          items.appendChild(renderThinkingBlock(block.thinking));
+        } else if (block.type === "text" && block.text) {
+          if (hasTools) {
+            // 调工具前的过渡性文字：和实时视图一样收进步骤明细
+            items.appendChild(renderHistoryNote(block.text));
+          } else {
+            answerParts.push(block.text);
+          }
+        } else if (block.type === "tool_use") {
+          items.appendChild(renderHistoryTool(block, results, subagentByTool));
+        }
+      }
+
+      stepBox.append(stepHead, items);
+      steps.appendChild(stepBox);
+    });
+
+    trace.append(head, steps);
+    body.appendChild(trace);
+
+    if (answerParts.length > 0) {
+      const answer = el("div", "answer");
+      answer.innerHTML = renderMarkdown(answerParts.join("\n\n"));
+      body.appendChild(answer);
+    }
+
+    row.append(avatar, body);
+    messagesEl.appendChild(row);
+  }
+
+  function renderHistoryNote(text) {
+    const note = el("div", "item note");
+    note.innerHTML = renderMarkdown(text);
+    return note;
+  }
+
+  /** 回放的单步工具卡片：整张可折叠，结果再套一层折叠。 */
+  function renderHistoryTool(tool, results, subagentByTool) {
+    const meta = TOOL_META[tool.name] || { icon: "⚙️", label: "调用工具" };
+    const box = el("details", "tool done");
+    box.open = true;
+
+    const toolHead = el("summary", "tool-head");
+    const icon = el("span", "tool-icon");
+    icon.textContent = meta.icon;
+    const label = el("span", "tool-label");
+    label.textContent = meta.label;
+    const badge = el("span", "tool-name");
+    badge.textContent = tool.name || "tool";
+    const status = el("span", "tool-status");
+    status.textContent = "完成";
+    toolHead.append(icon, label, badge, status);
+
+    const args = el("pre");
+    args.textContent = formatArgs(tool.name, tool.input || {});
+    box.append(toolHead, args);
+
+    const output = results.get(tool.id);
+    if (typeof output === "string" && output && looksLikeError(output)) {
+      status.textContent = "出错";
+      box.classList.add("error");
+    }
+    if (typeof output === "string" && output) {
+      const resultBox = el("details", "tool-result");
+      const summary = el("summary");
+      summary.textContent = `查看结果（${output.length} 字符）`;
+      const pre = el("pre");
+      pre.textContent = output;
+      resultBox.append(summary, pre);
+      box.appendChild(resultBox);
+    }
+
+    const events = subagentByTool.get(tool.id);
+    if (events && events.length > 0) {
+      const log = el("div", "subagent-log");
+      renderSubagentStatic(log, events);
+      box.appendChild(log);
+    }
+    return box;
+  }
+
+  /** 回放子 agent 的过程：每步一张可折叠小卡片，和实时视图一致。 */
+  function renderSubagentStatic(container, events) {
+    const pending = new Map();
+    for (const event of events) {
+      const kind = event && event.type;
+      if (kind === "tool_call") {
+        const row = el("details", "sub-tool");
+        row.open = true;
+        const meta = TOOL_META[event.name] || { icon: "⚙️", label: "调用工具" };
+        const head = el("summary", "sub-tool-head");
+        const icon = el("span", "tool-icon");
+        icon.textContent = meta.icon;
+        const label = el("span", "tool-label");
+        label.textContent = meta.label;
+        const badge = el("span", "tool-name");
+        badge.textContent = event.name || "tool";
+        const status = el("span", "tool-status");
+        status.textContent = "运行中…";
+        head.append(icon, label, badge, status);
+
+        const args = el("pre", "sub-tool-args");
+        args.textContent = formatArgs(event.name, event.input || {});
+        const out = el("pre", "sub-tool-out");
+        out.hidden = true;
+
+        row.append(head, args, out);
+        container.appendChild(row);
+        pending.set(event.id || "", { row, status, out });
+      } else if (kind === "tool_result") {
+        const sub = pending.get(event.id || "");
+        if (!sub) continue;
+        const text = String(event.output ?? "");
+        const failed = looksLikeError(text);
+        sub.status.textContent = failed ? "失败" : "完成";
+        sub.row.classList.add(failed ? "error" : "done");
+        sub.out.hidden = false;
+        sub.out.textContent = truncate(text, 1200);
+      } else if (kind === "tool_denied") {
+        appendSubagentNote(container, `用户拒绝执行 ${event.name || "操作"}`);
+      } else if (kind === "error") {
+        appendSubagentNote(container, `错误：${event.message || ""}`);
+      } else if (kind === "log") {
+        appendSubagentNote(container, event.text || "");
+      }
+    }
+  }
+
+  function appendSubagentNote(container, text) {
+    if (!text) return;
+    const line = el("div", "sub-tool-note");
+    line.textContent = text;
+    container.appendChild(line);
+  }
+
+  function closeSidebar() {
+    if (sidebarEl) sidebarEl.classList.remove("open");
   }
 
   // ── 操作权限模式 ──────────────────────────────────────────
@@ -220,6 +859,7 @@
     bubble.textContent = text;
     row.appendChild(bubble);
     messagesEl.appendChild(row);
+    return row;
   }
 
   function createAssistantTurn() {
@@ -238,6 +878,7 @@
     const traceCount = el("span", "trace-count");
     traceCount.textContent = "0 步";
     traceHead.append(traceTitle, traceCount);
+    attachTraceToggle(trace, traceHead);
     const steps = el("div", "steps");
     trace.append(traceHead, steps);
 
@@ -298,15 +939,7 @@
 
       addThinking(text) {
         const step = this.ensureStep();
-        const wrap = el("div", "item think");
-        const details = el("details");
-        const summary = el("summary");
-        summary.textContent = `模型思考（${String(text).length} 字符）`;
-        const body = el("div", "item-body");
-        body.textContent = text;
-        details.append(summary, body);
-        wrap.appendChild(details);
-        step.items.appendChild(wrap);
+        step.items.appendChild(renderThinkingBlock(text));
       },
 
       // ── 流式增量 ────────────────────────────────────────
@@ -380,8 +1013,10 @@
       addTool(id, name, args) {
         const step = this.ensureStep();
         const meta = TOOL_META[name] || { icon: "⚙️", label: "调用工具" };
-        const box = el("div", "tool");
-        const head = el("div", "tool-head");
+        // 整张卡片可折叠（和历史回放一致）：标题行常驻，参数/结果收进卡片
+        const box = el("details", "tool");
+        box.open = true;
+        const head = el("summary", "tool-head");
         const icon = el("span", "tool-icon");
         icon.textContent = meta.icon;
         const label = el("span", "tool-label");
@@ -650,7 +1285,11 @@
   function handleEvent(ev, turn) {
     switch (ev.type) {
       case "session":
-        saveSession(ev.session_id);
+        // 只有还在看这个会话时才把它记成当前会话；
+        // 切走之后后台那一轮发来的 session 事件不能把选中项改回去
+        if (state.sessionId === ev.session_id || !state.running) {
+          saveSession(ev.session_id);
+        }
         break;
       case "step":
         // 上一步的文字如果还没定性（后面还要调工具），先挪进步骤明细
@@ -716,6 +1355,8 @@
           turn.setAnswer(ev.text);
         }
         turn.finish("done");
+        // 这一轮结束后标题可能已经自动生成，刷新一下侧栏
+        refreshSessions();
         break;
       default:
         break;
@@ -728,18 +1369,24 @@
     const text = String(rawText ?? inputEl.value).trim();
     if (!text) return;
 
+    // 这一轮归属哪个会话，在发出去的时候就定下来：
+    // 中途切走会话，事件仍然要落到这一轮的 turn 上
+    const sessionId = state.sessionId;
+
     inputEl.value = "";
     resizeInput();
     removeEmptyState();
-    addUserMessage(text);
+    const userRow = addUserMessage(text);
 
     const turn = createAssistantTurn();
     messagesEl.appendChild(turn.root);
     scrollToBottom(true);
 
     state.controller = new AbortController();
+    state.running = { id: sessionId, turn, userRow };
     setBusy(true);
     setStatus("running", "处理中");
+    renderSessionList();
 
     try {
       const response = await fetch("/api/chat", {
@@ -747,7 +1394,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           message: text,
-          session_id: state.sessionId,
+          session_id: sessionId,
           mode: state.mode,
         }),
         signal: state.controller.signal,
@@ -769,7 +1416,8 @@
 
       await readEventStream(response.body, (ev) => {
         handleEvent(ev, turn);
-        scrollToBottom();
+        // 用户切到别的会话看着呢，别把那一页滚来滚去
+        if (state.sessionId === sessionId) scrollToBottom();
       });
       turn.finish("done");
     } catch (err) {
@@ -784,14 +1432,21 @@
       }
     } finally {
       state.controller = null;
+      if (state.running && state.running.turn === turn) state.running = null;
       setBusy(false);
       if (turn.hasError) {
         setStatus("error", "出错");
       } else if (statusEl.textContent === "处理中") {
         setStatus("idle", "空闲");
       }
-      scrollToBottom();
-      inputEl.focus();
+      // 任务可能在别的会话里跑完：刷新侧栏、更新标题 / 运行标记
+      renderSessionList();
+      refreshSessions();
+      // 用户已经切走的话，别把他正在看的会话滚到底、抢走输入焦点
+      if (state.sessionId === sessionId) {
+        scrollToBottom();
+        inputEl.focus();
+      }
     }
   }
 
@@ -812,14 +1467,11 @@
         /* 服务端不可达也照样清空本地界面 */
       }
     }
-    state.sessionId = "";
-    try {
-      localStorage.removeItem(SESSION_KEY);
-    } catch {
-      /* ignore */
-    }
+    saveSession(newSessionId());
     messagesEl.innerHTML = EMPTY_TEMPLATE;
     setStatus("idle", "空闲");
+    renderSessionList();
+    refreshSessions();
     inputEl.focus();
   }
 
@@ -866,6 +1518,16 @@
 
   resetBtn.addEventListener("click", resetChat);
   modeEl?.addEventListener("click", toggleMode);
+  newSessionBtn?.addEventListener("click", startNewSession);
+  sortBtn?.addEventListener("click", toggleSort);
+  manageBtn?.addEventListener("click", toggleManage);
+  bulkDeleteBtn?.addEventListener("click", () => {
+    deleteSessions([...state.selected]);
+  });
+  selectAllBox?.addEventListener("change", toggleSelectAll);
+  sidebarToggleBtn?.addEventListener("click", () => {
+    sidebarEl?.classList.toggle("open");
+  });
 
   // 空状态的建议问题用事件委托，重置后依然有效
   messagesEl.addEventListener("click", (event) => {
@@ -878,6 +1540,10 @@
   // ── 启动 ───────────────────────────────────────────────
   loadInfo();
   renderMode();
+  renderSortButton();
   resizeInput();
+  if (!state.sessionId) saveSession(newSessionId());
+  refreshSessions();
+  loadHistory(state.sessionId);
   inputEl.focus();
 })();
