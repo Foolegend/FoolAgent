@@ -20,10 +20,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import agents
@@ -31,6 +33,10 @@ import confirm
 
 # 派活的工具名
 TOOL_NAME = "delegate"
+
+# 子进程结构化进度事件的标记。
+# agent_runner 在 --json-events 模式下每行输出：标记 + JSON。
+EVENT_PREFIX = "@@FOOL_EVENT@@"
 
 # 启动器：跑 agent 定义的通用脚本，就在本文件旁边。
 # 用绝对路径而不是 "python src/agent_runner.py"——后者依赖工作目录正好是仓库根，
@@ -139,10 +145,25 @@ def _clamp_timeout(value) -> int:
     return max(MIN_TIMEOUT, min(seconds, MAX_TIMEOUT))
 
 
-def run(task: str, agent: str, base, timeout=DEFAULT_TIMEOUT) -> str:
+def _close_quietly(stream) -> None:
+    try:
+        stream.close()
+    except (OSError, AttributeError):
+        pass
+
+
+def run(task: str, agent: str, base, timeout=DEFAULT_TIMEOUT,
+        on_event=None) -> str:
     """派活：起独立进程跑一个 agent 定义，返回它的结论。
 
     base 是工作区根目录——子进程在里面找 .fool/agents/。
+    on_event 给了的话，子 agent 每走一步就回调一个结构化事件：
+        {"type": "tool_call", "id": ..., "name": "read", "input": {...}}
+        {"type": "tool_result", "id": ..., "name": "read", "output": "..."}
+        {"type": "tool_denied", "id": ..., "name": "bash"}
+        {"type": "error", "message": "..."}
+        {"type": "log", "text": "..."}          # 其它 stderr 文本
+    调用方可以实时展示进度，不用干等进程结束。
     """
     task = (task or "").strip()
     agent = (agent or "").strip()
@@ -161,8 +182,9 @@ def run(task: str, agent: str, base, timeout=DEFAULT_TIMEOUT) -> str:
     if not RUNNER.is_file():
         return f"错误：找不到启动器 {RUNNER}"
 
-    # 参数用列表传，不走 shell：任务描述里有引号、换行也安全
-    argv = [sys.executable, str(RUNNER), agent, task]
+    # 参数用列表传，不走 shell：任务描述里有引号、换行也安全。
+    # --json-events：让子 agent 把每一步打成结构化 JSON 行，下面实时解析转发。
+    argv = [sys.executable, str(RUNNER), agent, task, "--json-events"]
 
     # 确认通道的地址往下传：子 agent 要写文件、执行命令时，
     # 得通过同一条通道回到父进程去问用户。环境变量天然会往下传。
@@ -183,21 +205,79 @@ def run(task: str, agent: str, base, timeout=DEFAULT_TIMEOUT) -> str:
         kwargs["start_new_session"] = True
 
     process = subprocess.Popen(argv, **kwargs)
+
+    # stdout 是最终结论（可能很大，比如 10 万位的斐波那契数），stderr 是进度。
+    # 两条管道都得**同时**读：只 wait 不读，子进程写满管道缓冲区就会卡死。
+    out_chunks = []
+    notes = []
+
+    def pump_stdout():
+        try:
+            out_chunks.append(process.stdout.read())
+        finally:
+            _close_quietly(process.stdout)
+
+    def pump_stderr():
+        try:
+            for raw in iter(process.stderr.readline, b""):
+                text = raw.decode("utf-8", "replace").rstrip("\r\n")
+                if not text:
+                    continue
+
+                event = None
+                if text.startswith(EVENT_PREFIX):
+                    payload = text[len(EVENT_PREFIX):]
+                    try:
+                        event = json.loads(payload)
+                    except json.JSONDecodeError:
+                        event = None
+                    if not isinstance(event, dict):
+                        event = None
+
+                if event is None:
+                    # 普通 stderr 文本（拒绝提示、traceback 之类）
+                    event = {"type": "log", "text": text}
+                    notes.append(text)
+                elif event.get("type") == "tool_denied":
+                    notes.append(f"用户拒绝执行 {event.get('name')}")
+                elif event.get("type") == "error":
+                    notes.append(f"错误：{event.get('message')}")
+
+                if on_event is not None:
+                    try:
+                        on_event(event)
+                    except Exception:  # noqa: BLE001 - 进度展示出错不能拖垮派活
+                        pass
+        finally:
+            _close_quietly(process.stderr)
+
+    threads = [
+        threading.Thread(target=pump_stdout, daemon=True),
+        threading.Thread(target=pump_stderr, daemon=True),
+    ]
+    for thread in threads:
+        thread.start()
+
     try:
-        stdout, stderr = process.communicate(timeout=_clamp_timeout(timeout))
+        process.wait(timeout=_clamp_timeout(timeout))
     except subprocess.TimeoutExpired:
         _kill_tree(process)
         try:
-            process.communicate(timeout=5)
+            process.wait(timeout=5)
         except subprocess.TimeoutExpired:
             pass
+        for thread in threads:
+            thread.join(timeout=2)
         return (
             f"错误：派给「{agent}」的任务超时，已终止。"
             "可以把任务拆小一点再派，或者调大 timeout。"
         )
 
-    out = stdout.decode("utf-8", "replace").strip()
-    err = stderr.decode("utf-8", "replace").strip()
+    for thread in threads:
+        thread.join(timeout=5)
+
+    out = b"".join(out_chunks).decode("utf-8", "replace").strip()
+    err = "\n".join(notes).strip()
 
     if process.returncode != 0:
         # 子 agent 自己失败了：它把原因写在 stderr 上

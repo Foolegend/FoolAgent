@@ -252,6 +252,7 @@ confirm.ask(addr, "write", {...})  ──►  ConfirmServer._handle()
 **R2 "stdout 只有结论"在 delegate 里是明确取舍。**
 `delegate.run()` 在子 agent 成功（退出码 0）但 stderr 非空时，会把 stderr 附在结论后面，
 标注成「子 agent 的过程提示」——拒绝提示、`--show-steps` 的进度都在这里。
+另外这些进度在子 agent 运行期间就以**结构化 JSON 行**（前缀 `@@FOOL_EVENT@@`）实时回调给父进程（delegate 的 `on_event`），web 上渲染成和主 agent 一样的小工具卡片。
 这么做是怕父 agent 以为活干完了；代价是"父上下文绝对干净"没做到 100%。
 不带 `--show-steps` 时 stderr 通常只有拒绝提示，信息量很小。
 

@@ -467,10 +467,111 @@ class DispatchTest(unittest.TestCase):
             agents.parse_agent_file(manifest, Path(tmp.name))
         self.assertIn("delegate", str(caught.exception))
 
+    def test_agent_runner_emits_json_events(self) -> None:
+        """子进程在 --json-events 下吐的 JSON 行，delegate 能原样解析。"""
+        import io as _file_io
+        import json as _json
+        from contextlib import redirect_stderr
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        (root / "a.txt").write_text("hi\n", encoding="utf-8")
+        mini_agent.WORKSPACE = root
+
+        spec = agents.AgentSpec(
+            name="worker", description="测试用", prompt="你是一个 worker。",
+            tools=["read"],
+        )
+        client = FakeClient([
+            FakeResponse([tool_use("read", {"path": "a.txt"})], "tool_use"),
+            FakeResponse([text_block("done")], "end_turn"),
+        ])
+
+        buffer = _file_io.StringIO()
+        with redirect_stderr(buffer):
+            summary = agent_runner.run_agent_task(
+                spec, "读文件", client=client, json_events=True
+            )
+
+        prefix = mini_agent.delegate.EVENT_PREFIX
+        events = [
+            _json.loads(line[len(prefix):])
+            for line in buffer.getvalue().splitlines()
+            if line.startswith(prefix)
+        ]
+        self.assertEqual([event["type"] for event in events], ["tool_call", "tool_result"])
+        self.assertEqual(events[0]["name"], "read")
+        self.assertIn("hi", events[1]["output"])
+        self.assertEqual(summary, "done")
+
     def test_delegate_run_reports_unknown_agent(self) -> None:
         result = mini_agent.delegate.run("干活", "没有这个", ROOT)
         self.assertIn("没有名为", result)
         self.assertIn("sub-agent", result)
+
+    def test_delegate_streams_structured_events(self) -> None:
+        """子 agent 的每一步以结构化事件实时回调，而不是等进程结束才看到。"""
+        from unittest import mock
+        import io as _file_io
+        import json as _json
+
+        class FakeStreams:
+            def __init__(self, data: bytes) -> None:
+                self._buf = _file_io.BytesIO(data)
+
+            def read(self) -> bytes:
+                return self._buf.read()
+
+            def readline(self) -> bytes:
+                return self._buf.readline()
+
+            def close(self) -> None:
+                pass
+
+        events = [
+            {"type": "tool_call", "id": "t1", "name": "read", "input": {"path": "x"}},
+            {"type": "tool_denied", "id": "t2", "name": "bash"},
+        ]
+        stderr_text = "".join(
+            mini_agent.delegate.EVENT_PREFIX
+            + _json.dumps(event, ensure_ascii=False)
+            + "\n"
+            for event in events
+        ) + "[子 agent] 普通提示\n"
+
+        class FakeProc:
+            def __init__(self) -> None:
+                self.stdout = FakeStreams(b"conclusion\n")
+                self.stderr = FakeStreams(stderr_text.encode("utf-8"))
+                self.returncode = 0
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+            def poll(self):
+                return self.returncode
+
+        seen = {}
+
+        def fake_popen(argv, **kwargs):
+            seen["argv"] = argv
+            return FakeProc()
+
+        received = []
+        with mock.patch.object(mini_agent.delegate.subprocess, "Popen", fake_popen):
+            result = mini_agent.delegate.run(
+                "干活", "sub-agent", ROOT, on_event=received.append
+            )
+
+        self.assertIn("--json-events", seen["argv"])
+        self.assertEqual(
+            [event["type"] for event in received],
+            ["tool_call", "tool_denied", "log"],
+        )
+        self.assertIn("conclusion", result)
+        self.assertIn("用户拒绝执行 bash", result)
+        self.assertIn("普通提示", result)
 
     def test_delegate_run_rejects_empty_task(self) -> None:
         result = mini_agent.delegate.run("", "sub-agent", ROOT)

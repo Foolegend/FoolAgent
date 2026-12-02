@@ -572,6 +572,116 @@ button {
   overflow: auto;
 }
 
+/* 派活卡片的可折叠主体：标题行常驻，任务描述和子 agent 过程可收起 */
+.tool-body {
+  margin-top: 6px;
+}
+
+.tool-body > summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+  font-size: 11.5px;
+  color: var(--muted-2);
+}
+
+.tool-body > summary::-webkit-details-marker {
+  display: none;
+}
+
+.tool-body > summary::before {
+  content: "▸";
+  font-size: 10px;
+}
+
+.tool-body[open] > summary::before {
+  content: "▾";
+}
+
+.tool-body > summary:hover {
+  color: var(--accent);
+}
+
+/* 子 agent 的实时进度：嵌在 delegate 卡片里的小号工具卡片 */
+.subagent-log {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 0 0 10px;
+  padding-left: 10px;
+  border-left: 2px solid var(--line);
+}
+
+.sub-tool {
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.02);
+  padding: 6px 9px;
+}
+
+/* 每一步都是 <details>：summary 就是标题行，默认展开，点一下收起 */
+.sub-tool > summary {
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+}
+
+.sub-tool > summary::-webkit-details-marker {
+  display: none;
+}
+
+.sub-tool > summary::before {
+  content: "▸";
+  color: var(--muted-2);
+  font-size: 10px;
+}
+
+.sub-tool[open] > summary::before {
+  content: "▾";
+}
+
+.sub-tool > summary:hover .tool-label {
+  color: var(--accent);
+}
+
+.sub-tool-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+}
+
+.sub-tool-head .tool-icon {
+  width: 18px;
+  height: 18px;
+  font-size: 10px;
+}
+
+.sub-tool pre {
+  margin-top: 5px;
+  max-height: 140px;
+  font-size: 11px;
+}
+
+.sub-tool.done .tool-status {
+  color: var(--success);
+}
+
+.sub-tool.error .tool-status {
+  color: var(--danger);
+}
+
+.sub-tool-note {
+  color: #8fa0bb;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 /* 操作确认卡片 */
 .confirm {
   border: 1px solid rgba(250, 204, 21, 0.45);

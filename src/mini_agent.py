@@ -1004,13 +1004,18 @@ TOOL_IMPL = {
 DELEGATE_TOOL = "delegate"
 
 
-def tool_delegate(task: str, agent: str, timeout: int = 600) -> str:
+def tool_delegate(task: str, agent: str, timeout: int = 600,
+                  on_event=None) -> str:
     """把一个自成一体的子任务派给另一个 agent 去干。
 
     子 agent 跑在独立进程里（见 delegate.py）：上下文是空的，
     工具按它自己的白名单限制，有副作用的操作照样会转问用户。
+    on_event 给了的话，子 agent 每走一步都会回调一个结构化事件。
     """
-    return delegate.run(task=task, agent=agent, base=WORKSPACE, timeout=timeout)
+    return delegate.run(
+        task=task, agent=agent, base=WORKSPACE,
+        timeout=timeout, on_event=on_event,
+    )
 
 
 def build_api_tools(allowed_tools, specs=()) -> list:
@@ -1394,6 +1399,27 @@ def run_agent(
                         f"错误：工具 {name} 不在允许范围内。"
                         f"你能用的工具：{'、'.join(sorted(allowed_tools)) or '（没有）'}"
                     )
+                elif name == DELEGATE_TOOL:
+                    # 子 agent 在别的进程里跑，每走一步会回调到这里：
+                    # 转成结构化事件推给前端（渲染成卡片），终端也顺手打出来。
+                    def sub_event(event, _id=block_id):
+                        emit({
+                            "type": "subagent_event",
+                            "id": _id,
+                            "event": event,
+                        })
+                        if verbose:
+                            _print_subagent_event(event)
+
+                    kwargs = {
+                        key: args[key]
+                        for key in ("task", "agent", "timeout")
+                        if key in args
+                    }
+                    try:
+                        result = tool_delegate(on_event=sub_event, **kwargs)
+                    except Exception as e:
+                        result = f"错误：{e}"
                 else:
                     try:
                         result = CALLABLE_TOOLS[name](**args)
@@ -1454,6 +1480,23 @@ def _write_chunk(chunk):
         encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
         sys.stdout.write(chunk.encode(encoding, "replace").decode(encoding, "replace"))
     sys.stdout.flush()
+
+
+def _print_subagent_event(event: dict) -> None:
+    """终端里把子 agent 的一步打出来，和主 agent 的工具行风格一致。"""
+    kind = event.get("type")
+    if kind == "tool_call":
+        shown = json.dumps(event.get("input") or {}, ensure_ascii=False)
+        print(f"  │ → {event.get('name')}({shown[:120]})")
+    elif kind == "tool_result":
+        output = str(event.get("output") or "")
+        print(f"  │ ← {output[:120]}".replace("\n", " "))
+    elif kind == "tool_denied":
+        print(f"  │ ✗ {event.get('name')} 被用户拒绝")
+    elif kind == "error":
+        print(f"  │ 错误：{event.get('message')}")
+    else:
+        print(f"  │ {event.get('text', '')}")
 
 
 def _describe_tool(name, args) -> str:

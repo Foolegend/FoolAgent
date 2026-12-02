@@ -395,6 +395,10 @@
         const argsEl = el("pre");
         argsEl.textContent = formatArgs(name, args);
 
+        // 子 agent 的实时进度（delegate 专用）：嵌套的小工具卡片，边跑边追加
+        const logEl = el("div", "subagent-log");
+        logEl.hidden = true;
+
         const resultBox = el("details", "tool-result");
         resultBox.hidden = true;
         const summary = el("summary");
@@ -402,11 +406,93 @@
         const outputEl = el("pre");
         resultBox.append(summary, outputEl);
 
-        box.append(head, argsEl, resultBox);
+        let bodySummary = null;
+        if (name === "delegate") {
+          // 派活卡片整体可折叠：标题行常驻，任务描述和子 agent 过程收进 body，
+          // 步骤多了点一下就能收起来，不影响看别的。
+          const body = el("details", "tool-body");
+          body.open = true;
+          bodySummary = el("summary", "tool-body-summary");
+          bodySummary.textContent = "任务与子 agent 过程";
+          body.append(bodySummary, argsEl, logEl);
+          box.append(head, body, resultBox);
+        } else {
+          box.append(head, argsEl, logEl, resultBox);
+        }
         step.items.appendChild(box);
 
         const key = id || `anon-${step.items.children.length}`;
-        this.tools.set(key, { box, status, resultBox, summary, outputEl });
+        this.tools.set(key, {
+          box, status, resultBox, summary, outputEl, logEl, bodySummary,
+        });
+      },
+
+      /** 取（并显示）某个 delegate 卡片里的子 agent 进度区。 */
+      subagentLog(id) {
+        const entry = this.tools.get(id || "");
+        if (!entry || !entry.logEl) return null;
+        entry.logEl.hidden = false;
+        entry.subTools = entry.subTools || new Map();
+        return { entry, wrap: entry.logEl };
+      },
+
+      /** 子 agent 调了一次工具：在 delegate 卡片里补一张可折叠的小卡片。 */
+      addSubagentTool(id, ev) {
+        const log = this.subagentLog(id);
+        if (!log) return;
+        const meta = TOOL_META[ev.name] || { icon: "⚙️", label: "调用工具" };
+
+        // 整张卡片就是一个 <details>：收起时只剩「图标 + 工具名 + 状态」，
+        // 点开才看参数和结果，步骤多的时候不会糊成一大片。
+        const row = el("details", "sub-tool");
+        row.open = true;
+        const head = el("summary", "sub-tool-head");
+        const icon = el("span", "tool-icon");
+        icon.textContent = meta.icon;
+        const label = el("span", "tool-label");
+        label.textContent = meta.label;
+        const badge = el("span", "tool-name");
+        badge.textContent = ev.name || "tool";
+        const status = el("span", "tool-status");
+        status.textContent = "运行中…";
+        head.append(icon, label, badge, status);
+
+        const argsEl = el("pre", "sub-tool-args");
+        argsEl.textContent = formatArgs(ev.name, ev.input || {});
+        const outEl = el("pre", "sub-tool-out");
+        outEl.hidden = true;
+
+        row.append(head, argsEl, outEl);
+        log.wrap.appendChild(row);
+        log.entry.subTools.set(ev.id || "", { row, status, outEl });
+
+        if (log.entry.bodySummary) {
+          const count = log.entry.subTools.size;
+          log.entry.bodySummary.textContent = `任务与子 agent 过程（${count} 步）`;
+        }
+      },
+
+      /** 子 agent 的工具跑完了：更新状态和结果。 */
+      finishSubagentTool(id, ev) {
+        const log = this.subagentLog(id);
+        if (!log) return;
+        const sub = log.entry.subTools.get(ev.id || "");
+        if (!sub) return;
+        const text = String(ev.output ?? "");
+        const failed = looksLikeError(text);
+        sub.status.textContent = failed ? "失败" : "完成";
+        sub.row.classList.add(failed ? "error" : "done");
+        sub.outEl.hidden = false;
+        sub.outEl.textContent = truncate(text, 1200);
+      },
+
+      /** 子 agent 的其它提示（被拒绝、出错、普通日志）。 */
+      addSubagentNote(id, text) {
+        const log = this.subagentLog(id);
+        if (!log || !text) return;
+        const line = el("div", "sub-tool-note");
+        line.textContent = text;
+        log.wrap.appendChild(line);
       },
 
       finishTool(id, name, output) {
@@ -590,6 +676,29 @@
       case "tool_result":
         turn.finishTool(ev.id, ev.name, ev.output);
         break;
+      case "subagent_event": {
+        const sub = ev.event || {};
+        switch (sub.type) {
+          case "tool_call":
+            turn.addSubagentTool(ev.id, sub);
+            break;
+          case "tool_result":
+            turn.finishSubagentTool(ev.id, sub);
+            break;
+          case "tool_denied":
+            turn.addSubagentNote(ev.id, `用户拒绝执行 ${sub.name || "操作"}`);
+            break;
+          case "error":
+            turn.addSubagentNote(ev.id, `错误：${sub.message || ""}`);
+            break;
+          case "log":
+            turn.addSubagentNote(ev.id, sub.text || "");
+            break;
+          default:
+            break;
+        }
+        break;
+      }
       case "confirm":
         turn.addConfirm(ev.id, ev.name, ev.input);
         break;

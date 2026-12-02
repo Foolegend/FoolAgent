@@ -361,6 +361,10 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             self.send_header(name, value)
         self.end_headers()
 
+        # 写 SSE 的不止请求线程：子 agent 的进度由读管道的线程回调过来，
+        # 确认卡片由 ConfirmServer 的线程回调过来。两条 SSE 帧不能交错，加锁。
+        emit_lock = threading.Lock()
+
         def emit(event: dict) -> None:
             """把 run_agent 的进度事件写成一条 SSE。
 
@@ -368,11 +372,12 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             一路抛回 run_agent，让本轮尽快停止。
             """
             data = json.dumps(event, ensure_ascii=False, default=str)
-            try:
-                self.wfile.write(f"data: {data}\n\n".encode("utf-8"))
-                self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError, OSError) as exc:
-                raise ClientDisconnected() from exc
+            with emit_lock:
+                try:
+                    self.wfile.write(f"data: {data}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+                    raise ClientDisconnected() from exc
 
         # 需要确认时：把询问推给前端，等用户点允许 / 拒绝
         confirm_callback = None
