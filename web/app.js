@@ -9,6 +9,7 @@
   const inputEl = document.getElementById("input");
   const sendBtn = document.getElementById("send");
   const voiceBtn = document.getElementById("voice");
+  const speakBtn = document.getElementById("speak");
   const hintTextEl = document.getElementById("hint-text");
   const resetBtn = document.getElementById("reset");
   const statusEl = document.getElementById("status");
@@ -29,6 +30,7 @@
   const SESSION_KEY = "dayu.session";
   const MODE_KEY = "dayu.mode";
   const SORT_KEY = "dayu.sort";
+  const SPEAK_KEY = "dayu.speak";
   const MAX_STEP_LABEL = 999;
 
   // 操作权限模式：ask = 每次写文件/执行命令都要点允许；auto = 自动放行
@@ -58,12 +60,17 @@
     running: null,
     voice: "idle",
     voiceDetail: "",
+    speak: readSpeak(),
   };
 
   const DEFAULT_HINT = "Enter 发送 / Shift+Enter 换行";
   const MAX_VOICE_MS = 120 * 1000;
+  const BROWSER_SPEECH_TIMEOUT_MS = 1500;
   let voiceCapture = null;
   let voiceMaxTimer = null;
+  let speechTimer = null;
+  let speechId = 0;
+  let serverSpeechPending = false;
 
   // ── 会话 id ────────────────────────────────────────────
   function readSession() {
@@ -393,6 +400,7 @@
     if (!id) return;
     closeSidebar();
     if (id === state.sessionId) return;
+    stopSpeaking();
 
     // 切走不打断后台任务：请求继续跑，跑完会落盘，切回来还能看到结果。
     saveSession(id);
@@ -411,6 +419,7 @@
 
   function startNewSession() {
     // 正在跑的任务留在后台，切回对应会话还能接着看
+    stopSpeaking();
     saveSession(newSessionId());
     messagesEl.innerHTML = EMPTY_TEMPLATE;
     setStatus(state.busy ? "running" : "idle", state.busy ? "处理中" : "空闲");
@@ -915,6 +924,7 @@
       liveThinking: "",
       thinkingParts: null,
       renderTimer: null,
+      spoken: false,
 
       addStep(number) {
         trace.hidden = false;
@@ -1358,10 +1368,12 @@
         break;
       case "final":
         turn.setAnswer(ev.text || "");
+        speakFinal(turn, ev.text || "");
         break;
       case "done":
         if (!turn.hasAnswer && !turn.hasError && ev.text) {
           turn.setAnswer(ev.text);
+          speakFinal(turn, ev.text);
         }
         turn.finish("done");
         // 这一轮结束后标题可能已经自动生成，刷新一下侧栏
@@ -1370,6 +1382,214 @@
       default:
         break;
     }
+  }
+
+  // ── 语音播报 ───────────────────────────────────────────
+  function readSpeak() {
+    try {
+      return localStorage.getItem(SPEAK_KEY) !== "off";
+    } catch {
+      return true;
+    }
+  }
+
+  function saveSpeak() {
+    try {
+      localStorage.setItem(SPEAK_KEY, state.speak ? "on" : "off");
+    } catch {
+      /* 隐私模式下 localStorage 不可用，忽略 */
+    }
+  }
+
+  function speechSupported() {
+    return Boolean(
+      window &&
+        window.speechSynthesis &&
+        typeof window.speechSynthesis.speak === "function" &&
+        typeof window.SpeechSynthesisUtterance === "function"
+    );
+  }
+
+  function renderSpeakButton() {
+    if (!speakBtn) return;
+    speakBtn.disabled = false;
+    speakBtn.classList.toggle("active", state.speak);
+    const label = state.speak
+      ? "语音播报：开（点击关闭）"
+      : "语音播报：关（点击开启）";
+    speakBtn.title = label;
+    speakBtn.setAttribute("aria-label", label);
+    speakBtn.setAttribute("aria-pressed", state.speak ? "true" : "false");
+  }
+
+  function toggleSpeak() {
+    state.speak = !state.speak;
+    saveSpeak();
+    if (!state.speak) stopSpeaking();
+    renderSpeakButton();
+  }
+
+  function clearSpeechTimer() {
+    if (speechTimer) {
+      clearTimeout(speechTimer);
+      speechTimer = null;
+    }
+  }
+
+  function stopSpeaking() {
+    speechId += 1;
+    clearSpeechTimer();
+    if (speechSupported()) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        /* 取消失败忽略 */
+      }
+    }
+    if (serverSpeechPending) {
+      serverSpeechPending = false;
+      postJSON("/api/tts/stop", {}).catch(() => {
+        /* 停止请求失败忽略 */
+      });
+    }
+  }
+
+  /**
+   * 浏览器语音合成不可用时的兜底：让服务端用系统 TTS 朗读。
+   * 例如 snap 版 Chromium 被沙箱限制，speechSynthesis 存在但不出声。
+   */
+  function speakOnServer(text) {
+    if (!state.speak) return;
+    serverSpeechPending = true;
+    setHintText("正在准备语音播报…");
+    const clearHint = () => {
+      if (hintTextEl && hintTextEl.textContent === "正在准备语音播报…") {
+        setHintText(DEFAULT_HINT);
+      }
+    };
+    postJSON("/api/tts", { text })
+      .then((data) => {
+        clearHint();
+        if (data && data.ok) return;
+        serverSpeechPending = false;
+        const message = (data && data.error) || "未知错误";
+        console.warn("服务端语音播报失败：", message);
+        setHintText(`语音播报失败：${message}`, true);
+      })
+      .catch((err) => {
+        clearHint();
+        serverSpeechPending = false;
+        const message = err && err.message ? err.message : String(err);
+        console.warn("语音播报失败：", message);
+        setHintText(`语音播报失败：${message}`, true);
+      });
+  }
+
+  /** 把 Markdown 回答整理成适合朗读的纯文本（去掉代码块与标记符号）。 */
+  function speechPlainText(markdown) {
+    let text = String(markdown ?? "");
+    text = text.replace(/(?:```|~~~)[\s\S]*?(?:```|~~~)/g, " ");
+    text = text.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1");
+    text = text.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1");
+    text = text.replace(/<[^>]+>/g, " ");
+    text = text.replace(/^\s*(?:[-*_]\s*){3,}$/gm, " ");
+    text = text.replace(/^\s{0,3}#{1,6}\s+/gm, "");
+    text = text.replace(/^\s{0,3}>\s?/gm, "");
+    text = text.replace(/^\s*(?:[-*+]|\d+[.)])\s+/gm, "");
+    text = text.replace(/\|/g, " ");
+    text = text.replace(/[*_~`]+/g, "");
+    text = text.replace(/\s+/g, " ").trim();
+    return text;
+  }
+
+  function getSpeechVoices() {
+    if (!speechSupported() || typeof window.speechSynthesis.getVoices !== "function") {
+      return [];
+    }
+    try {
+      return window.speechSynthesis.getVoices() || [];
+    } catch {
+      return [];
+    }
+  }
+
+  function pickSpeechVoice(lang, voices) {
+    const list = Array.isArray(voices) ? voices : getSpeechVoices();
+    if (!list.length) return null;
+    const lower = String(lang || "").toLowerCase();
+    const prefix = lower.slice(0, 2);
+    return (
+      list.find((voice) => String(voice.lang || "").toLowerCase() === lower) ||
+      list.find((voice) =>
+        String(voice.lang || "").toLowerCase().startsWith(prefix)
+      ) ||
+      null
+    );
+  }
+
+  function speakText(text) {
+    if (!state.speak) return;
+    const plain = speechPlainText(text);
+    if (!plain) return;
+    stopSpeaking();
+    const id = speechId;
+    if (!speechSupported()) {
+      speakOnServer(plain);
+      return;
+    }
+    const voices = getSpeechVoices();
+    if (!voices.length) {
+      // snap 版 Chromium 常见：API 在但没有任何可用声音，直接走服务端
+      speakOnServer(plain);
+      return;
+    }
+
+    const lang =
+      (document.documentElement && document.documentElement.lang) || "zh-CN";
+    let utterance;
+    try {
+      utterance = new window.SpeechSynthesisUtterance(plain);
+    } catch {
+      speakOnServer(plain);
+      return;
+    }
+    utterance.lang = lang;
+    const voice = pickSpeechVoice(lang, voices);
+    if (voice) utterance.voice = voice;
+
+    const attempt = { started: false, fellBack: false };
+    const fallback = () => {
+      if (id !== speechId || attempt.started || attempt.fellBack) return;
+      attempt.fellBack = true;
+      clearSpeechTimer();
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        /* 取消失败忽略 */
+      }
+      speakOnServer(plain);
+    };
+    utterance.onstart = () => {
+      if (id !== speechId) return;
+      attempt.started = true;
+      clearSpeechTimer();
+    };
+    utterance.onerror = () => fallback();
+
+    try {
+      window.speechSynthesis.speak(utterance);
+    } catch {
+      fallback();
+      return;
+    }
+    clearSpeechTimer();
+    speechTimer = setTimeout(fallback, BROWSER_SPEECH_TIMEOUT_MS);
+  }
+
+  function speakFinal(turn, text) {
+    if (!turn || turn.spoken || !text) return;
+    turn.spoken = true;
+    speakText(text);
   }
 
   // ── 语音输入 ───────────────────────────────────────────
@@ -1633,10 +1853,17 @@
       if (!response.ok) {
         let detail = `HTTP ${response.status}`;
         try {
-          const data = await response.json();
+          const text = await response.text();
+          let data = null;
+          try {
+            data = JSON.parse(text);
+          } catch {
+            /* 非 JSON 错误体 */
+          }
           if (data && data.error) detail += `：${data.error}`;
+          else if (text.trim()) detail += `：${text.trim().slice(0, 160)}`;
         } catch {
-          /* 非 JSON 错误体，保留状态码 */
+          /* 读取错误体失败，保留状态码 */
         }
         throw new Error(detail);
       }
@@ -1674,6 +1901,7 @@
     // 中途切走会话，事件仍然要落到这一轮的 turn 上
     const sessionId = state.sessionId;
 
+    stopSpeaking();
     inputEl.value = "";
     resizeInput();
     removeEmptyState();
@@ -1704,10 +1932,17 @@
       if (!response.ok) {
         let detail = `HTTP ${response.status}`;
         try {
-          const data = await response.json();
+          const text = await response.text();
+          let data = null;
+          try {
+            data = JSON.parse(text);
+          } catch {
+            /* 非 JSON 错误体 */
+          }
           if (data && data.error) detail += `：${data.error}`;
+          else if (text.trim()) detail += `：${text.trim().slice(0, 160)}`;
         } catch {
-          /* 非 JSON 错误体，保留状态码 */
+          /* 读取错误体失败，保留状态码 */
         }
         throw new Error(detail);
       }
@@ -1753,6 +1988,7 @@
 
   // ── 重置 ───────────────────────────────────────────────
   async function resetChat() {
+    stopSpeaking();
     if (state.busy) {
       state.controller?.abort();
     }
@@ -1828,6 +2064,10 @@
     });
   }
 
+  if (speakBtn) {
+    speakBtn.addEventListener("click", toggleSpeak);
+  }
+
   resetBtn.addEventListener("click", resetChat);
   modeEl?.addEventListener("click", toggleMode);
   newSessionBtn?.addEventListener("click", startNewSession);
@@ -1852,6 +2092,7 @@
   // ── 启动 ───────────────────────────────────────────────
   loadInfo();
   renderMode();
+  renderSpeakButton();
   renderSortButton();
   resizeInput();
   if (!state.sessionId) saveSession(newSessionId());

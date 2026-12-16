@@ -184,6 +184,92 @@ class WebAppRenderTest(unittest.TestCase):
         ])
         self.assertEqual(len(state["tools"]), 1)
 
+    # ── 语音播报 ─────────────────────────────────────────────
+
+    def test_final_answer_is_spoken_once(self) -> None:
+        state = self.render([
+            {"type": "step", "step": 1},
+            {"type": "text_delta", "text": "你好"},
+            {"type": "final", "text": "你好"},
+            {"type": "done", "text": "你好"},
+        ])
+        self.assertEqual(len(state["spoken"]), 1)
+        self.assertEqual(state["spoken"][0]["text"], "你好")
+        self.assertTrue(state["speakActive"])
+        self.assertEqual(state["speakPressed"], "true")
+
+    def test_spoken_text_strips_markdown_and_code(self) -> None:
+        state = self.render([
+            {"type": "final",
+             "text": "## 标题\n\n**重点** 看 `foo()`\n\n"
+                     "```py\nprint(1)\n```\n[文档](https://example.test)"},
+        ])
+        self.assertEqual(len(state["spoken"]), 1)
+        text = state["spoken"][0]["text"]
+        self.assertIn("标题", text)
+        self.assertIn("重点", text)
+        self.assertIn("文档", text)
+        self.assertNotIn("##", text)
+        self.assertNotIn("**", text)
+        self.assertNotIn("print(1)", text)
+        self.assertNotIn("https://", text)
+
+    def test_done_event_fallback_is_spoken(self) -> None:
+        state = self.render([
+            {"type": "done", "text": "兜底回答"},
+        ])
+        self.assertEqual(len(state["spoken"]), 1)
+        self.assertEqual(state["spoken"][0]["text"], "兜底回答")
+
+    def test_long_answer_is_not_truncated(self) -> None:
+        long_text = "字" * 1000
+        state = self.render([
+            {"type": "final", "text": long_text},
+        ])
+        self.assertEqual(len(state["spoken"]), 1)
+        self.assertEqual(state["spoken"][0]["text"], long_text)
+
+    def test_speak_can_be_toggled_off(self) -> None:
+        state = self.render([
+            {"type": "__click_speak"},
+            {"type": "final", "text": "最终结果"},
+        ])
+        self.assertEqual(state["spoken"], [])
+        self.assertFalse(state["speakActive"])
+        self.assertEqual(state["speakPressed"], "false")
+        self.assertGreaterEqual(state["speechCancelled"], 1)
+
+    def test_toggling_speak_back_on_restores_reading(self) -> None:
+        state = self.render([
+            {"type": "__click_speak"},
+            {"type": "__click_speak"},
+            {"type": "final", "text": "最终结果"},
+        ])
+        self.assertEqual(len(state["spoken"]), 1)
+        self.assertTrue(state["speakActive"])
+
+    def test_server_tts_is_used_when_browser_speech_fails(self) -> None:
+        """浏览器语音合成不出声（例如 snap Chromium）时自动走服务端兜底。"""
+        state = self.render([
+            {"type": "__speech_fail"},
+            {"type": "final", "text": "**兜底**朗读"},
+            {"type": "done", "text": "**兜底**朗读"},
+        ])
+        self.assertEqual(state["spoken"], [])
+        tts = [r for r in state["ttsRequests"] if r["url"] == "/api/tts"]
+        self.assertEqual(len(tts), 1)
+        self.assertEqual(tts[0]["body"]["text"], "兜底朗读")
+
+    def test_disabling_speak_stops_server_tts(self) -> None:
+        state = self.render([
+            {"type": "__speech_fail"},
+            {"type": "final", "text": "第一句"},
+            {"type": "__click_speak"},
+        ])
+        urls = [r["url"] for r in state["ttsRequests"]]
+        self.assertIn("/api/tts", urls)
+        self.assertIn("/api/tts/stop", urls)
+
     # ── 模式开关 ─────────────────────────────────────────────
 
     def test_mode_button_shows_current_mode(self) -> None:

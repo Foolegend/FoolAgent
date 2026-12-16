@@ -61,6 +61,12 @@ except ImportError:  # 同上
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import delegate
 
+try:
+    import speech
+except ImportError:  # 同上
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import speech
+
 
 # ─────────────────────────────────────────────
 # 配置
@@ -1463,9 +1469,15 @@ REPL_HELP = """命令：
   /memory  查看跨会话长期记忆
   /yes     本会话内自动允许写文件 / 执行命令
   /ask     恢复逐次询问（默认）
+  /speak   开关语音播报（把最终回答读出来）
   /help    显示本帮助
   /exit    退出（也可以按 Ctrl-D）
 其他输入都会发给模型，多轮上下文自动保留。"""
+
+
+def _speech_status(detail):
+    """语音播报的进度（下载模型 / 合成语音）打到 stderr，别干扰终端正文。"""
+    print(f"  （{detail}）", file=sys.stderr, flush=True)
 
 
 def _write_chunk(chunk):
@@ -1587,8 +1599,13 @@ def interactive(client=None, verbose: bool = True) -> None:
 def _interactive_loop(client, verbose, confirmer) -> None:
     """交互循环本体。单独拆出来是为了让确认服务能用 try/finally 关掉。"""
     history = []
+    speech_config = speech.load_speech_config()
+    speech_state = {"enabled": bool(speech_config.get("enabled", True))}
     print("\n交互模式已启动，直接输入问题回车发送。输入 /help 查看命令。")
     print("操作权限：每次询问（写文件 / 执行命令前会问你；/yes 可切成自动允许）")
+    if speech.resolve_engine(speech_config) is not None:
+        state_label = "开" if speech_state["enabled"] else "关"
+        print(f"语音播报：{state_label}（/speak 切换）")
 
     while True:
         try:
@@ -1631,11 +1648,23 @@ def _interactive_loop(client, verbose, confirmer) -> None:
             confirmer.state["auto"] = False
             print("已切换到【每次询问】：写文件 / 执行命令前都会问一遍。")
             continue
+        if command == "/speak":
+            speech_state["enabled"] = not speech_state["enabled"]
+            if speech_state["enabled"]:
+                if speech.resolve_engine(speech_config) is None:
+                    print("没有找到可用的语音引擎（Windows SAPI / macOS say / "
+                          "Linux espeak / spd-say），播报会被跳过。")
+                else:
+                    print("语音播报已开启：模型给出最终回答后会自动朗读。")
+            else:
+                speech.stop_speaking()
+                print("语音播报已关闭。")
+            continue
 
         # Ctrl-C 打断本轮：把历史回滚到本轮开始前，避免留下半截对话
         snapshot = len(history)
         try:
-            run_agent(
+            reply = run_agent(
                 text,
                 client=client,
                 verbose=verbose,
@@ -1648,6 +1677,15 @@ def _interactive_loop(client, verbose, confirmer) -> None:
             print("\n本轮已取消。")
             continue
         print()
+        if reply and speech_state["enabled"]:
+            # 只在真终端里播报：测试 / 管道里没有真人听，也免得刷一堆子进程
+            if speech.cli_enabled({**speech_config, "enabled": True}):
+                speech.speak_text(
+                    reply,
+                    config=speech_config,
+                    enabled=True,
+                    on_status=_speech_status,
+                )
 
 
 # ─────────────────────────────────────────────
@@ -1680,12 +1718,20 @@ if __name__ == "__main__":
             server = confirm.ConfirmServer(confirmer)
             confirm.set_addr(server.addr)
             try:
-                run_agent(
+                reply = run_agent(
                     prompt,
                     client=client,
                     on_text=_write_chunk,
                     on_confirm=confirmer,
                 )
+                if reply:
+                    speech_config = speech.load_speech_config()
+                    if speech.cli_enabled(speech_config):
+                        speech.speak_text(
+                            reply,
+                            config=speech_config,
+                            on_status=_speech_status,
+                        )
             finally:
                 server.close()
                 confirm.set_addr(None)

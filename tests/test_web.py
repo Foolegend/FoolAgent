@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import sys
@@ -223,6 +224,7 @@ class WebServerTest(unittest.TestCase):
         self.assertIn("拙愚智能".encode("utf-8"), body)
         self.assertIn(b"/yugong.svg", body)
         self.assertIn(b'id="voice"', body)
+        self.assertIn(b'id="speak"', body)
         self.assertIn(b'id="hint-text"', body)
 
         status, content_type, body = self.get("/yugong.svg")
@@ -565,6 +567,44 @@ class WebServerTest(unittest.TestCase):
         finally:
             caught.exception.close()
 
+    def test_options_preflight_is_handled(self) -> None:
+        request = urllib.request.Request(
+            self.base + "/api/chat",
+            method="OPTIONS",
+            headers={"Origin": self.base, "Host": self.base.split("//", 1)[1]},
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            self.assertEqual(response.status, 204)
+            self.assertIn("POST", response.headers.get("Allow") or "")
+
+    def test_stop_body_does_not_poison_keepalive_connection(self) -> None:
+        """回归：/api/tts/stop 没读完请求体 {} 时，同一连接的下一个 POST 会变成 501。"""
+        host, port = self.server.server_address[:2]
+        with mock.patch.object(web_server.speech, "stop_speaking"):
+            conn = http.client.HTTPConnection(host, port, timeout=10)
+            try:
+                conn.request(
+                    "POST",
+                    "/api/tts/stop",
+                    body="{}",
+                    headers={"Content-Type": "application/json"},
+                )
+                first = conn.getresponse()
+                self.assertEqual(first.status, 200)
+                first.read()
+
+                conn.request(
+                    "POST",
+                    "/api/chat",
+                    body=json.dumps({"message": "   ", "session_id": "keepalive"}),
+                    headers={"Content-Type": "application/json"},
+                )
+                second = conn.getresponse()
+                self.assertEqual(second.status, 400)
+                second.read()
+            finally:
+                conn.close()
+
 
 def make_wav_bytes() -> bytes:
     buffer = io.BytesIO()
@@ -725,6 +765,77 @@ class VoiceEndpointTest(unittest.TestCase):
             self.assertEqual(caught.exception.code, 403)
         finally:
             caught.exception.close()
+
+
+class TtsEndpointTest(unittest.TestCase):
+    """POST /api/tts：浏览器语音合成不可用时的服务端兜底。"""
+
+    def setUp(self) -> None:
+        self.server = web_server.create_server("127.0.0.1", 0, client=None)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.addCleanup(self._stop_server)
+
+    def _stop_server(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+    def post_json(self, path: str, payload: Dict[str, Any]):
+        request = urllib.request.Request(
+            self.base + path,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                return response.status, json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as error:
+            try:
+                return error.code, json.loads(error.read().decode("utf-8"))
+            finally:
+                error.close()
+
+    def test_tts_speaks_with_system_engine(self) -> None:
+        config = {"enabled": True, "engine": "spd", "maxChars": 500}
+        with mock.patch.object(
+            web_server.speech, "load_speech_config", return_value=config
+        ), mock.patch.object(
+            web_server.speech, "resolve_engine", return_value="spd"
+        ), mock.patch.object(
+            web_server.speech, "speak_text", return_value=True
+        ) as speak:
+            status, payload = self.post_json("/api/tts", {"text": "你好"})
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["engine"], "spd")
+        speak.assert_called_once()
+        self.assertEqual(speak.call_args.args[0], "你好")
+
+    def test_tts_reports_missing_engine(self) -> None:
+        with mock.patch.object(
+            web_server.speech, "load_speech_config", return_value={"enabled": True}
+        ), mock.patch.object(
+            web_server.speech, "resolve_engine", return_value=None
+        ):
+            status, payload = self.post_json("/api/tts", {"text": "你好"})
+        self.assertEqual(status, 200)
+        self.assertFalse(payload["ok"])
+        self.assertIn("没有可用的系统语音引擎", payload["error"])
+
+    def test_tts_rejects_empty_text(self) -> None:
+        status, payload = self.post_json("/api/tts", {"text": "   "})
+        self.assertEqual(status, 400)
+        self.assertIn("text", payload["error"])
+
+    def test_tts_stop_cancels_system_speech(self) -> None:
+        with mock.patch.object(web_server.speech, "stop_speaking") as stop:
+            status, payload = self.post_json("/api/tts/stop", {})
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["ok"])
+        stop.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -18,6 +18,8 @@
     POST /api/session/title   给会话改名（空标题 = 恢复自动命名）
     POST /api/session/delete  删除会话（支持批量）
     POST /api/voice/transcribe  上传 WAV，SSE 推送识别进度与结果
+    POST /api/tts        用服务端系统语音引擎朗读文本（浏览器 TTS 不可用时兜底）
+    POST /api/tts/stop   停止服务端朗读
 
 安全提示：这个服务把拥有文件读写 / 命令执行能力的 agent 暴露成了 HTTP 接口，
 默认只绑定 127.0.0.1。不要在没有额外鉴权和隔离的情况下改成 0.0.0.0。
@@ -45,12 +47,14 @@ try:
     import sessions
     import confirm
     import voice
+    import speech
 except ImportError:  # pragma: no cover - 直接运行时走这里
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import mini_agent
     import sessions
     import confirm
     import voice
+    import speech
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -252,14 +256,33 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args) -> None:
         sys.stderr.write(f"[{self.log_date_time_string()}] {fmt % args}\n")
 
+    def _drain_body(self, limit: int = MAX_BODY) -> None:
+        """把请求体读掉，避免 HTTP/1.1 keep-alive 连接上残留字节污染下一个请求。"""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self.close_connection = True
+            return
+        if length <= 0:
+            return
+        if length > limit:
+            self.close_connection = True
+            return
+        try:
+            self.rfile.read(length)
+        except OSError:
+            self.close_connection = True
+
     def _json_body(self) -> dict:
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError as exc:
+            self.close_connection = True
             raise ValueError("Content-Length 不合法") from exc
         if length <= 0:
             return {}
         if length > MAX_BODY:
+            self.close_connection = True
             raise ValueError(f"请求体过大（>{MAX_BODY} 字节）")
         raw = self.rfile.read(length)
         try:
@@ -276,6 +299,8 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
 
@@ -334,22 +359,36 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         else:
             self.send_json(404, {"error": "未找到"})
 
+    def do_OPTIONS(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 约定
+        """浏览器预检请求：同源才放行，避免默认的 501 Unsupported method。"""
+        origin = self.headers.get("Origin")
+        if origin and urlsplit(origin).netloc.lower() != (self.headers.get("Host") or "").lower():
+            self.send_json(403, {"error": "跨源请求被拒绝"})
+            return
+        self.send_response(204)
+        self.send_header("Allow", "GET, POST, OPTIONS")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 约定
         # 只接受同源、JSON 的请求：防止随便一个网页通过表单/简单请求
         # 偷偷驱动本机的 agent（localhost 服务常见的 CSRF 风险）。
         origin = self.headers.get("Origin")
         if origin and urlsplit(origin).netloc.lower() != (self.headers.get("Host") or "").lower():
+            self._drain_body()
             self.send_json(403, {"error": "跨源请求被拒绝"})
             return
         content_type = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         path = urlsplit(self.path).path
         if path == "/api/voice/transcribe":
             if content_type not in ("audio/wav", "audio/x-wav", "audio/wave"):
+                self._drain_body()
                 self.send_json(415, {"error": "Content-Type 必须是 audio/wav"})
                 return
             self.handle_voice_transcribe()
             return
         if content_type != "application/json":
+            self._drain_body()
             self.send_json(415, {"error": "Content-Type 必须是 application/json"})
             return
 
@@ -363,7 +402,14 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             self.handle_session_title()
         elif path == "/api/session/delete":
             self.handle_session_delete()
+        elif path == "/api/tts":
+            self.handle_tts()
+        elif path == "/api/tts/stop":
+            self._drain_body()
+            speech.stop_speaking()
+            self.send_json(200, {"ok": True})
         else:
+            self._drain_body()
             self.send_json(404, {"error": "未找到"})
 
     # ── 接口实现 ──────────────────────────────
@@ -417,6 +463,37 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                 session.title = title
         self.send_json(200, {"ok": True, "title": title})
 
+    def handle_tts(self) -> None:
+        """用服务端系统 TTS 朗读文本，给浏览器语音合成不可用时兜底。"""
+        try:
+            payload = self._json_body()
+        except ValueError as exc:
+            self.send_json(400, {"error": str(exc)})
+            return
+        text = str(payload.get("text") or "").strip()
+        if not text:
+            self.send_json(400, {"error": "text 不能为空"})
+            return
+
+        config = speech.load_speech_config()
+        engine = speech.resolve_engine(config)
+        if engine is None:
+            self.send_json(200, {
+                "ok": False,
+                "error": "没有可用的系统语音引擎",
+            })
+            return
+        def on_status(detail: str) -> None:
+            print(f"[tts] {detail}", file=sys.stderr, flush=True)
+
+        if not speech.speak_text(text, config=config, on_status=on_status):
+            self.send_json(200, {
+                "ok": False,
+                "error": "语音播报被关闭或文本为空",
+            })
+            return
+        self.send_json(200, {"ok": True, "engine": engine})
+
     def handle_voice_transcribe(self) -> None:
         """接收浏览器录好的 WAV，用当前语音方案识别后通过 SSE 返回。
 
@@ -426,12 +503,16 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
+            self.close_connection = True
             self.send_json(400, {"error": "Content-Length 不合法"})
             return
         if length <= 44:
+            if length > 0:
+                self.rfile.read(length)
             self.send_json(400, {"error": "没有收到音频数据"})
             return
         if length > MAX_VOICE_BODY:
+            self.close_connection = True
             self.send_json(413, {"error": "音频过大"})
             return
         body = self.rfile.read(length)

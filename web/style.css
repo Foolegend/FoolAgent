@@ -1385,6 +1385,12 @@ details.tool[open] > summary::before {
   border-color: rgba(94, 234, 212, 0.4);
 }
 
+.voice.active {
+  color: var(--accent);
+  border-color: rgba(94, 234, 212, 0.45);
+  background: var(--accent-soft);
+}
+
 .voice:disabled {
   opacity: 0.55;
   cursor: default;

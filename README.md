@@ -38,6 +38,7 @@ python src/mini_agent.py "你的任务"    # 单次任务：跑完就退出
 你 > /clear         # 清空上下文，从零开始
 你 > /yes           # 本会话内自动允许写文件 / 执行命令
 你 > /ask           # 恢复逐次询问（默认）
+你 > /speak         # 开关语音播报（把最终回答读出来）
 你 > /exit          # 退出（Ctrl-D 同）
 ```
 
@@ -398,6 +399,7 @@ python src/web_server.py --port 9000 --no-browser
 - 写文件 / 执行命令前的**确认卡片**，点「允许 / 拒绝」；
 - 顶栏的**权限模式开关**（「每次询问 / 自动允许」），自动模式下不弹卡片；
 - 输入框右侧的**麦克风按钮**：点击开始录音、再点一次结束，识别结果插入光标处（见下文「语音输入」）；
+- 麦克风旁的**扬声器按钮**：开关语音播报，最终回答会自动用浏览器语音朗读（见下文「语音播报」）；
 - 出错时的红色提示；运行中可点「停止」中断本轮。
 
 实现只用标准库，没有 Web 框架、没有前端构建步骤，也没有 CDN 依赖：
@@ -406,7 +408,8 @@ python src/web_server.py --port 9000 --no-browser
 | --------------------------------------------------------- | -------------------------------------------------------- |
 | `src/web_server.py`                                     | HTTP 服务 + SSE 流式推送                                 |
 | `src/voice.py`                                          | 语音输入：读 `voice.json`、下载模型、WAV 转文字          |
-| `web/index.html` · `web/style.css` · `web/app.js` | 原生前端（含浏览器侧录音与语音按钮）                     |
+| `src/speech.py`                                         | 终端语音播报：调用系统 TTS，读 `voice.json` 的 `tts` 段  |
+| `web/index.html` · `web/style.css` · `web/app.js` | 原生前端（含浏览器侧录音、麦克风与语音播报按钮）         |
 | `web/yugong.svg`                                        | 标识图：愚公移山（手绘 SVG，无二进制资源）               |
 | `web/markdown.js`                                       | 轻量 Markdown 渲染器（无第三方依赖，可被 Node 直接测试） |
 | `run_agent(..., on_event=...)`                          | 把 agent loop 的每一步转成结构化事件                     |
@@ -435,6 +438,8 @@ python src/web_server.py --port 9000 --no-browser
 | `POST` | `/api/confirm` | 入参 `{"request_id", "approved"}`，回答一次确认询问                 |
 | `POST` | `/api/reset`   | 清空某个会话的上下文                                                  |
 | `POST` | `/api/voice/transcribe` | `Content-Type: audio/wav` 的原始 WAV，返回 SSE 识别进度与结果 |
+| `POST` | `/api/tts` | 入参 `{"text"}`，用服务端系统语音引擎朗读（浏览器 TTS 不可用时兜底） |
+| `POST` | `/api/tts/stop` | 停止服务端正在朗读的内容 |
 
 `session_id` 由前端生成并保存在 `localStorage`，刷新页面后仍能继续多轮对话；
 点「清空对话」会同时清掉服务端历史。不同会话之间互不干扰，同一会话的并发请求会串行执行。
@@ -478,6 +483,49 @@ POST 到 `/api/voice/transcribe`，识别结果插入输入框光标处。
 浏览器需要通过 `localhost` / `127.0.0.1` 或 HTTPS 打开才能获得麦克风权限；
 识别服务通过 SSE 推送 `voice_state`（`loading` / `transcribing` + `detail`）、
 `voice_text`、`voice_error`、`voice_done` 事件。
+
+### 语音播报
+
+模型给出最终回答（`final` / `done` 事件）后，会自动把文字朗读出来；代码块和
+Markdown 标记会先去掉，只读正文（默认不截断；可在配置里用 `maxChars` 设置上限）。
+
+- **网页版**：优先使用浏览器自带的 Web Speech API（`speechSynthesis`）；如果浏览器
+  没有任何可用声音（例如 snap 版 Chromium 受沙箱限制，`speechSynthesis` 存在但不出声）
+  或合成出错，会自动改为调用 `/api/tts`，由服务端朗读。麦克风旁的扬声器按钮可开关，
+  状态记在 `localStorage`，默认开启。服务端兜底会在运行 `web_server.py` 的那台机器上
+  出声，默认本机访问时正好对应你的扬声器。
+- **终端版**：`src/speech.py` 自动选择语音引擎——Linux 优先用离线神经网络语音
+  sherpa-onnx + VITS 中文女声模型（首次使用自动下载到 `~/.fool/voice/`，声音比 espeak
+  自然很多）；Windows 用 `System.Speech`（PowerShell）、macOS 用 `say`。自动模式下
+  下载失败或合成出错会回退到 `espeak-ng` / `espeak` / `spd-say`。交互模式里可以用
+  `/speak` 随时开关；设置环境变量 `FOOL_TTS=0` 可全局关闭。终端只有在 stdout 是真实
+  终端时才播报，管道 / 测试场景自动跳过。
+
+引擎、音色与文本长度可在 `voice.json` 的 `tts` 段调整（没有可用引擎时静默跳过）：
+
+```json
+{
+  "tts": {
+    "enabled": true,
+    "engine": "auto",
+    "language": "zh",
+    "voice": "",
+    "maxChars": 0,
+    "sherpa": {
+      "modelDir": "~/.fool/voice/models/vits-zh-theresa",
+      "runtimeDir": "~/.fool/voice/runtime",
+      "numThreads": 2,
+      "speed": 1.0,
+      "download": true
+    }
+  }
+}
+```
+
+`engine` 支持 `auto` / `sherpa` / `sapi` / `say` / `espeak` / `spd`；`voice` 是系统
+引擎对应的声音名称（留空用系统默认）；`maxChars` 限制单次朗读的字数（`0` 表示不截断，
+默认不限制，改成正整数可只读开头）；`tts.sherpa.download=false` 可禁用首次自动下载
+离线模型（约 130 MB），已下载过的模型会直接离线使用。
 
 > ⚠️ 网页版把拥有文件读写和命令执行能力的 agent 暴露成了 HTTP 接口。
 > 默认只绑定 `127.0.0.1`，不要在没有额外鉴权和容器隔离的情况下改成 `0.0.0.0`。
@@ -566,6 +614,7 @@ src/compress.py         上下文压缩：瘦身旧工具输出 + 成对丢弃�
 src/confirm.py          跨进程确认通道：子 agent 通过它问用户
 src/web_server.py       浏览器对话框后端：标准库 HTTP + SSE 进度流 + 确认往返
 src/voice.py            语音输入后端：voice.json、离线 sherpa-onnx / 在线 ASR / Windows SAPI
+src/speech.py           语音播报后端：读 voice.json 的 tts 段，调用系统 TTS 读最终回答
 web/
   index.html            对话框页面
   style.css             样式（深色主题、移动端适配）
@@ -586,6 +635,7 @@ tests/
   test_qiangpiao_skill.py  12306 技能：站名解析、席位归一化、离线解析
   test_web.py           on_event 事件契约 + HTTP/SSE 接口 + 语音上传接口
   test_voice.py         语音输入：配置、引擎选择、模型下载、WAV 解析与识别分发
+  test_speech.py        语音播报：配置、文本整理、引擎选择、命令构造与播报分发
   test_webapp.py        前端渲染（node + 最小 DOM，缺 node 时跳过）
   test_markdown.py      Markdown 渲染器测试（调用 node，缺 node 时跳过）
   test_config.py        .env 解析与客户端构造
@@ -682,6 +732,12 @@ python -m unittest tests.test_live -v
   离线模型下载源为 `hf-mirror.com`，失败自动回退 `huggingface.co`。
   浏览器录音依赖 Web Audio API（AudioContext），需要麦克风权限；Linux 上若使用
   `sapi` 引擎会不可用，请使用默认的 sherpa 或配置 `asr`。
+- 网页版语音播报优先用浏览器的 `speechSynthesis`，检测到没有可用声音或出错会自动
+  回退到服务端 TTS；如果两边都不出声，通常是浏览器沙箱没权限且服务端也缺少语音引擎
+  （Linux 需要 `espeak-ng` / `spd-say` 且语音服务可用）。离线神经网络语音首次使用
+  需要下载约 130 MB 模型和运行时（缓存到 `~/.fool/voice/`），之后完全离线；CPU 合成
+  大约每 100 字需要 10 秒左右，回答很长时会等一会儿才开始播放。终端版找不到引擎时
+  不会报错，只是不朗读。
 
 ---
 

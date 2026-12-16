@@ -155,7 +155,7 @@ const events = JSON.parse(process.argv[3] || "[]");
 
 const document = buildDocument([
   "messages", "input", "send", "reset", "status", "model-line", "workspace",
-  "mode", "voice", "hint-text",
+  "mode", "voice", "speak", "hint-text",
 ]);
 
 const localStorage = {
@@ -165,8 +165,35 @@ const localStorage = {
   removeItem(key) { delete this._data[key]; },
 };
 
+const spoken = [];
+const ttsRequests = [];
+let speechCancelled = 0;
+let browserSpeechWorks = true;
+function FakeUtterance(text) {
+  this.text = text;
+  this.lang = "";
+  this.voice = null;
+  this.onstart = null;
+  this.onerror = null;
+}
+
 const fakeWindow = {
   FoolMarkdown: require(path.join(path.dirname(appPath), "markdown.js")),
+  SpeechSynthesisUtterance: FakeUtterance,
+  speechSynthesis: {
+    speak(utterance) {
+      if (browserSpeechWorks) {
+        spoken.push({ text: utterance.text, lang: utterance.lang });
+        if (typeof utterance.onstart === "function") utterance.onstart();
+      } else if (typeof utterance.onerror === "function") {
+        utterance.onerror({ error: "synthesis-failed" });
+      }
+    },
+    cancel() { speechCancelled += 1; },
+    getVoices() {
+      return browserSpeechWorks ? [{ lang: "zh-CN", name: "Test Voice" }] : [];
+    },
+  },
 };
 
 // app.js 是 IIFE，把内部函数暴露出来给测试用（只改这一处，源码本身不动）
@@ -181,15 +208,26 @@ if (patched === source) {
 }
 
 // app.js 启动时会拉一次 /api/info，给个假的成功响应，免得刷错误日志
-const fakeFetch = () => Promise.resolve({
-  ok: true,
-  json: () => Promise.resolve({
-    model: "test-model",
-    client: "test-client",
-    workspace: "/tmp",
-    base_url: "",
-  }),
-});
+const fakeFetch = (url, options) => {
+  if (String(url).startsWith("/api/tts")) {
+    let body = {};
+    try { body = JSON.parse((options && options.body) || "{}"); } catch {}
+    ttsRequests.push({ url: String(url), body });
+    return Promise.resolve({
+      ok: true,
+      json: () => Promise.resolve({ ok: true }),
+    });
+  }
+  return Promise.resolve({
+    ok: true,
+    json: () => Promise.resolve({
+      model: "test-model",
+      client: "test-client",
+      workspace: "/tmp",
+      base_url: "",
+    }),
+  });
+};
 
 const factory = new Function("window", "document", "localStorage", "fetch", patched);
 factory(fakeWindow, document, localStorage, fakeFetch);
@@ -255,6 +293,17 @@ for (const event of events) {
     (button.listeners.click || []).forEach((fn) => fn({ target: button }));
     continue;
   }
+  // "__click_speak" 点语音播报开关
+  if (event.type === "__click_speak") {
+    const button = document.getElementById("speak");
+    (button.listeners.click || []).forEach((fn) => fn({ target: button }));
+    continue;
+  }
+  // "__speech_fail" 模拟浏览器语音合成不可用（如 snap Chromium 被沙箱拦住）
+  if (event.type === "__speech_fail") {
+    browserSpeechWorks = false;
+    continue;
+  }
   fakeWindow.__test.handleEvent(event, turn);
   // 增量渲染是节流（50ms）的，这里同步冲掉定时器
   if (turn.renderTimer) {
@@ -267,11 +316,19 @@ for (const event of events) {
 const root = turn.root;
 const answer = root.querySelector(".answer");
 const modeButton = document.getElementById("mode");
+const speakButton = document.getElementById("speak");
 
 const summary = {
   answerHtml: answer ? answer.innerHTML : "",
   modeLabel: modeButton ? modeButton.textContent : "",
   modeAuto: modeButton ? modeButton._classes.has("auto") : false,
+  spoken: spoken,
+  ttsRequests: ttsRequests,
+  speechCancelled: speechCancelled,
+  speakActive: speakButton ? speakButton._classes.has("active") : false,
+  speakDisabled: speakButton ? speakButton.disabled : false,
+  speakPressed: speakButton ? speakButton.getAttribute("aria-pressed") : "",
+  speakTitle: speakButton ? speakButton.title : "",
   notes: root.querySelectorAll(".item.note").map((n) => n.textContent),
   thinking: root.querySelectorAll(".item.think").map((n) => n.textContent),
   tools: root.querySelectorAll(".tool").map((t) => ({
