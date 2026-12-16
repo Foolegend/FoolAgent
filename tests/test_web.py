@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import sys
 import tempfile
@@ -10,8 +11,10 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+import wave
 from pathlib import Path
 from typing import Any, Dict, List
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -219,6 +222,8 @@ class WebServerTest(unittest.TestCase):
         self.assertIn("text/html", content_type)
         self.assertIn("拙愚智能".encode("utf-8"), body)
         self.assertIn(b"/yugong.svg", body)
+        self.assertIn(b'id="voice"', body)
+        self.assertIn(b'id="hint-text"', body)
 
         status, content_type, body = self.get("/yugong.svg")
         self.assertEqual(status, 200)
@@ -557,6 +562,167 @@ class WebServerTest(unittest.TestCase):
             urllib.request.urlopen(request, timeout=10)
         try:
             self.assertEqual(caught.exception.code, 415)
+        finally:
+            caught.exception.close()
+
+
+def make_wav_bytes() -> bytes:
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x00\x00" * 800)
+    return buffer.getvalue()
+
+
+class VoiceEndpointTest(unittest.TestCase):
+    """POST /api/voice/transcribe：WAV 上传 + SSE 识别事件。"""
+
+    def setUp(self) -> None:
+        self.server = web_server.create_server("127.0.0.1", 0, client=None)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.addCleanup(self._stop_server)
+
+    def _stop_server(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+    def post_voice(self, body: bytes, content_type: str = "audio/wav"):
+        request = urllib.request.Request(
+            self.base + "/api/voice/transcribe",
+            data=body,
+            headers={"Content-Type": content_type},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=15) as response:
+            self.assertTrue(
+                response.headers.get_content_type().startswith("text/event-stream")
+            )
+            events = []
+            for raw_line in response:
+                line = raw_line.decode("utf-8").strip()
+                if line.startswith("data:"):
+                    events.append(json.loads(line[5:].strip()))
+            return events
+
+    def test_transcribe_success_streams_events_and_cleans_temp_file(self):
+        wav = make_wav_bytes()
+        captured: Dict[str, Any] = {}
+
+        def fake_transcribe(path, config, options):
+            captured["path"] = path
+            captured["size"] = Path(path).stat().st_size
+            options["on_status"]("正在识别语音…")
+            return "  你好世界  "
+
+        with mock.patch.object(
+            web_server.voice, "load_voice_config",
+            return_value={"error": None},
+        ), mock.patch.object(
+            web_server.voice, "transcribe_file", side_effect=fake_transcribe
+        ):
+            events = self.post_voice(wav)
+
+        self.assertEqual(
+            [event["type"] for event in events],
+            ["voice_state", "voice_text", "voice_done"],
+        )
+        self.assertEqual(events[0]["state"], "transcribing")
+        self.assertEqual(events[1]["text"], "你好世界")
+        self.assertEqual(captured["size"], len(wav))
+        self.assertFalse(Path(captured["path"]).exists(), "临时 WAV 应该被清理")
+
+    def test_download_progress_is_reported_as_loading(self):
+        def fake_transcribe(path, config, options):
+            options["on_status"]("正在下载 SenseVoice 模型…")
+            options["on_progress"]({"message": "正在下载 SenseVoice 模型 (50%)"})
+            return "ok"
+
+        with mock.patch.object(
+            web_server.voice, "load_voice_config",
+            return_value={"error": None},
+        ), mock.patch.object(
+            web_server.voice, "transcribe_file", side_effect=fake_transcribe
+        ):
+            events = self.post_voice(make_wav_bytes())
+
+        states = [e for e in events if e["type"] == "voice_state"]
+        self.assertTrue(states)
+        self.assertTrue(all(e["state"] == "loading" for e in states))
+        self.assertIn("50%", states[-1]["detail"])
+        self.assertEqual(events[-2]["type"], "voice_text")
+
+    def test_transcribe_error_is_sent_as_voice_error(self):
+        with mock.patch.object(
+            web_server.voice, "load_voice_config",
+            return_value={"error": None},
+        ), mock.patch.object(
+            web_server.voice, "transcribe_file",
+            side_effect=RuntimeError("模型下载失败"),
+        ):
+            events = self.post_voice(make_wav_bytes())
+
+        self.assertEqual([e["type"] for e in events], ["voice_error", "voice_done"])
+        self.assertIn("模型下载失败", events[0]["message"])
+
+    def test_empty_result_is_reported_as_error(self):
+        with mock.patch.object(
+            web_server.voice, "load_voice_config",
+            return_value={"error": None},
+        ), mock.patch.object(
+            web_server.voice, "transcribe_file", return_value="   "
+        ):
+            events = self.post_voice(make_wav_bytes())
+
+        self.assertEqual(events[0]["type"], "voice_error")
+        self.assertIn("没有识别到", events[0]["message"])
+
+    def test_voice_endpoint_rejects_wrong_content_type(self):
+        request = urllib.request.Request(
+            self.base + "/api/voice/transcribe",
+            data=json.dumps({"audio": "x"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(request, timeout=10)
+        try:
+            self.assertEqual(caught.exception.code, 415)
+        finally:
+            caught.exception.close()
+
+    def test_voice_endpoint_rejects_non_wav_body(self):
+        request = urllib.request.Request(
+            self.base + "/api/voice/transcribe",
+            data=b"not a wav file" * 10,
+            headers={"Content-Type": "audio/wav"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(request, timeout=10)
+        try:
+            self.assertEqual(caught.exception.code, 400)
+        finally:
+            caught.exception.close()
+
+    def test_voice_endpoint_rejects_cross_origin(self):
+        request = urllib.request.Request(
+            self.base + "/api/voice/transcribe",
+            data=make_wav_bytes(),
+            headers={
+                "Content-Type": "audio/wav",
+                "Origin": "http://evil.example",
+            },
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(request, timeout=10)
+        try:
+            self.assertEqual(caught.exception.code, 403)
         finally:
             caught.exception.close()
 

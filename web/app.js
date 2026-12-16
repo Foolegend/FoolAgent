@@ -8,6 +8,8 @@
   const messagesEl = document.getElementById("messages");
   const inputEl = document.getElementById("input");
   const sendBtn = document.getElementById("send");
+  const voiceBtn = document.getElementById("voice");
+  const hintTextEl = document.getElementById("hint-text");
   const resetBtn = document.getElementById("reset");
   const statusEl = document.getElementById("status");
   const modelLine = document.getElementById("model-line");
@@ -54,7 +56,14 @@
     selected: new Set(),
     // 正在后台跑的那一轮：切走会话时不打断它，切回来还能接着看
     running: null,
+    voice: "idle",
+    voiceDetail: "",
   };
+
+  const DEFAULT_HINT = "Enter 发送 / Shift+Enter 换行";
+  const MAX_VOICE_MS = 120 * 1000;
+  let voiceCapture = null;
+  let voiceMaxTimer = null;
 
   // ── 会话 id ────────────────────────────────────────────
   function readSession() {
@@ -1363,6 +1372,298 @@
     }
   }
 
+  // ── 语音输入 ───────────────────────────────────────────
+  function setHintText(text, isError) {
+    if (!hintTextEl) return;
+    hintTextEl.textContent = text || DEFAULT_HINT;
+    hintTextEl.classList.toggle("error", Boolean(isError));
+  }
+
+  function setVoiceState(next, detail) {
+    const value =
+      next === "starting" ||
+      next === "recording" ||
+      next === "transcribing" ||
+      next === "loading"
+        ? next
+        : "idle";
+    state.voice = value;
+    state.voiceDetail = typeof detail === "string" ? detail : "";
+    if (voiceBtn) {
+      voiceBtn.disabled =
+        value === "starting" ||
+        value === "transcribing" ||
+        value === "loading";
+      voiceBtn.classList.toggle("recording", value === "recording");
+      voiceBtn.classList.toggle(
+        "busy",
+        value === "starting" || value === "transcribing" || value === "loading"
+      );
+      const label =
+        value === "recording"
+          ? "停止录音"
+          : value === "transcribing"
+            ? "正在识别语音"
+            : value === "loading"
+              ? "正在准备语音模型"
+              : value === "starting"
+                ? "正在启动录音"
+                : "语音输入";
+      voiceBtn.title = label;
+      voiceBtn.setAttribute("aria-label", label);
+    }
+    if (value === "starting") setHintText("正在启动录音…");
+    else if (value === "recording") setHintText("正在录音…再次点击麦克风停止");
+    else if (value === "loading") {
+      setHintText(state.voiceDetail || "正在准备离线语音模型…");
+    } else if (value === "transcribing") {
+      setHintText(state.voiceDetail || "正在识别语音…");
+    } else if (value === "idle") setHintText(DEFAULT_HINT);
+  }
+
+  function showVoiceError(error) {
+    const message =
+      error && error.message ? error.message : String(error || "未知错误");
+    setVoiceState("idle");
+    setHintText(`语音输入失败：${message}`, true);
+    console.warn("语音输入失败：", message);
+  }
+
+  /** 把识别结果插入输入框光标处。 */
+  function insertVoiceText(text) {
+    const value = typeof text === "string" ? text : "";
+    if (!value || !inputEl) return;
+    const current = inputEl.value;
+    const start =
+      inputEl.selectionStart == null ? current.length : inputEl.selectionStart;
+    const end = inputEl.selectionEnd == null ? start : inputEl.selectionEnd;
+    inputEl.value = current.slice(0, start) + value + current.slice(end);
+    const caret = start + value.length;
+    if (inputEl.setSelectionRange) inputEl.setSelectionRange(caret, caret);
+    resizeInput();
+    inputEl.focus();
+    inputEl.scrollTop = inputEl.scrollHeight;
+  }
+
+  /** 浏览器侧录好的 float PCM 重采样到 16 kHz、编码成 16-bit 单声道 WAV。 */
+  function encodeWavBlob(chunks, sampleRate) {
+    let total = 0;
+    for (const chunk of chunks) total += chunk.length;
+    const merged = new Float32Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.length;
+    }
+    let samples = merged;
+    if (sampleRate !== 16000 && sampleRate > 0) {
+      const ratio = sampleRate / 16000;
+      const length = Math.max(1, Math.round(total / ratio));
+      samples = new Float32Array(length);
+      const last = Math.max(0, total - 1);
+      for (let i = 0; i < length; i += 1) {
+        const pos = i * ratio;
+        const left = Math.min(Math.floor(pos), last);
+        const frac = pos - left;
+        const a = total ? merged[left] : 0;
+        const b = total ? merged[Math.min(left + 1, last)] : 0;
+        samples[i] = a + (b - a) * frac;
+      }
+    }
+    const buffer = new ArrayBuffer(44 + samples.length * 2);
+    const view = new DataView(buffer);
+    const writeAscii = (offset, text) => {
+      for (let i = 0; i < text.length; i += 1) {
+        view.setUint8(offset + i, text.charCodeAt(i));
+      }
+    };
+    writeAscii(0, "RIFF");
+    view.setUint32(4, 36 + samples.length * 2, true);
+    writeAscii(8, "WAVE");
+    writeAscii(12, "fmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, 16000, true);
+    view.setUint32(28, 32000, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeAscii(36, "data");
+    view.setUint32(40, samples.length * 2, true);
+    for (let i = 0; i < samples.length; i += 1) {
+      const sample = Math.max(-1, Math.min(1, samples[i]));
+      view.setInt16(44 + i * 2, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+    }
+    return new Blob([buffer], { type: "audio/wav" });
+  }
+
+  function cleanupVoiceCapture() {
+    if (voiceMaxTimer) {
+      clearTimeout(voiceMaxTimer);
+      voiceMaxTimer = null;
+    }
+    const capture = voiceCapture;
+    voiceCapture = null;
+    if (!capture) return null;
+    try {
+      capture.processor.onaudioprocess = null;
+      capture.processor.disconnect();
+      capture.source.disconnect();
+      capture.gain.disconnect();
+    } catch {
+      /* 已经断开就忽略 */
+    }
+    try {
+      capture.stream.getTracks().forEach((track) => track.stop());
+    } catch {
+      /* 已经停止就忽略 */
+    }
+    try {
+      if (capture.context.state !== "closed") capture.context.close();
+    } catch {
+      /* 忽略关闭失败 */
+    }
+    return capture;
+  }
+
+  async function startVoice() {
+    if (state.voice !== "idle") return;
+    if (
+      typeof navigator === "undefined" ||
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.getUserMedia !== "function"
+    ) {
+      showVoiceError("当前浏览器不支持麦克风访问。");
+      return;
+    }
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) {
+      showVoiceError("当前浏览器不支持录音。");
+      return;
+    }
+    setVoiceState("starting");
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+        },
+      });
+    } catch (err) {
+      showVoiceError(
+        err && err.name === "NotAllowedError"
+          ? "麦克风权限被拒绝。"
+          : err && err.message
+            ? err.message
+            : err
+      );
+      return;
+    }
+    if (state.voice !== "starting") {
+      stream.getTracks().forEach((track) => track.stop());
+      return;
+    }
+    let context;
+    try {
+      context = new AudioCtx();
+      if (context.state === "suspended" && context.resume) await context.resume();
+      const source = context.createMediaStreamSource(stream);
+      const processor = context.createScriptProcessor(4096, 1, 1);
+      const gain = context.createGain();
+      gain.gain.value = 0;
+      const chunks = [];
+      processor.onaudioprocess = (event) => {
+        if (state.voice !== "recording") return;
+        chunks.push(new Float32Array(event.inputBuffer.getChannelData(0)));
+      };
+      source.connect(processor);
+      processor.connect(gain);
+      gain.connect(context.destination);
+      voiceCapture = {
+        stream,
+        context,
+        source,
+        processor,
+        gain,
+        chunks,
+        sampleRate: context.sampleRate || 44100,
+      };
+      setVoiceState("recording");
+      voiceMaxTimer = setTimeout(() => {
+        if (state.voice === "recording") void stopVoice();
+      }, MAX_VOICE_MS);
+    } catch (err) {
+      stream.getTracks().forEach((track) => track.stop());
+      try {
+        if (context && context.close) context.close();
+      } catch {
+        /* 忽略 */
+      }
+      showVoiceError(err && err.message ? err.message : err);
+    }
+  }
+
+  async function stopVoice() {
+    if (state.voice !== "recording") return;
+    const capture = cleanupVoiceCapture();
+    if (!capture) {
+      showVoiceError("录音尚未开始。");
+      return;
+    }
+    if (!capture.chunks.length) {
+      showVoiceError("没有录到音频。");
+      return;
+    }
+    let blob;
+    try {
+      blob = encodeWavBlob(capture.chunks, capture.sampleRate);
+    } catch (err) {
+      showVoiceError(err && err.message ? err.message : err);
+      return;
+    }
+    setVoiceState("transcribing");
+    try {
+      const response = await fetch("/api/voice/transcribe", {
+        method: "POST",
+        headers: { "Content-Type": "audio/wav" },
+        body: blob,
+      });
+      if (!response.ok) {
+        let detail = `HTTP ${response.status}`;
+        try {
+          const data = await response.json();
+          if (data && data.error) detail += `：${data.error}`;
+        } catch {
+          /* 非 JSON 错误体，保留状态码 */
+        }
+        throw new Error(detail);
+      }
+      if (!response.body) throw new Error("当前浏览器不支持流式响应");
+      await readEventStream(response.body, (ev) => {
+        switch (ev.type) {
+          case "voice_state":
+            setVoiceState(ev.state, ev.detail);
+            break;
+          case "voice_text":
+            insertVoiceText(ev.text);
+            break;
+          case "voice_error":
+            showVoiceError(ev.message);
+            break;
+          case "voice_done":
+            break;
+          default:
+            break;
+        }
+      });
+      if (state.voice !== "idle") setVoiceState("idle");
+    } catch (err) {
+      showVoiceError(err && err.message ? err.message : err);
+    }
+  }
+
   // ── 发送 ───────────────────────────────────────────────
   async function send(rawText) {
     if (state.busy) return;
@@ -1515,6 +1816,17 @@
     }
     send();
   });
+
+  if (voiceBtn) {
+    voiceBtn.addEventListener("click", () => {
+      if (state.voice === "recording") {
+        void stopVoice();
+        return;
+      }
+      if (state.voice !== "idle") return;
+      void startVoice();
+    });
+  }
 
   resetBtn.addEventListener("click", resetChat);
   modeEl?.addEventListener("click", toggleMode);

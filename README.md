@@ -397,6 +397,7 @@ python src/web_server.py --port 9000 --no-browser
 - 每次工具调用的名称、参数、执行结果（结果默认折叠，点开可看完整输出）；
 - 写文件 / 执行命令前的**确认卡片**，点「允许 / 拒绝」；
 - 顶栏的**权限模式开关**（「每次询问 / 自动允许」），自动模式下不弹卡片；
+- 输入框右侧的**麦克风按钮**：点击开始录音、再点一次结束，识别结果插入光标处（见下文「语音输入」）；
 - 出错时的红色提示；运行中可点「停止」中断本轮。
 
 实现只用标准库，没有 Web 框架、没有前端构建步骤，也没有 CDN 依赖：
@@ -404,7 +405,8 @@ python src/web_server.py --port 9000 --no-browser
 | 文件                                                      | 作用                                                     |
 | --------------------------------------------------------- | -------------------------------------------------------- |
 | `src/web_server.py`                                     | HTTP 服务 + SSE 流式推送                                 |
-| `web/index.html` · `web/style.css` · `web/app.js` | 原生前端                                                 |
+| `src/voice.py`                                          | 语音输入：读 `voice.json`、下载模型、WAV 转文字          |
+| `web/index.html` · `web/style.css` · `web/app.js` | 原生前端（含浏览器侧录音与语音按钮）                     |
 | `web/yugong.svg`                                        | 标识图：愚公移山（手绘 SVG，无二进制资源）               |
 | `web/markdown.js`                                       | 轻量 Markdown 渲染器（无第三方依赖，可被 Node 直接测试） |
 | `run_agent(..., on_event=...)`                          | 把 agent loop 的每一步转成结构化事件                     |
@@ -432,9 +434,50 @@ python src/web_server.py --port 9000 --no-browser
 | `POST` | `/api/chat`    | 入参 `{"message", "session_id"}`，返回 `text/event-stream` 事件流 |
 | `POST` | `/api/confirm` | 入参 `{"request_id", "approved"}`，回答一次确认询问                 |
 | `POST` | `/api/reset`   | 清空某个会话的上下文                                                  |
+| `POST` | `/api/voice/transcribe` | `Content-Type: audio/wav` 的原始 WAV，返回 SSE 识别进度与结果 |
 
 `session_id` 由前端生成并保存在 `localStorage`，刷新页面后仍能继续多轮对话；
 点「清空对话」会同时清掉服务端历史。不同会话之间互不干扰，同一会话的并发请求会串行执行。
+
+### 语音输入
+
+和 FoolCode VS Code 扩展使用同一套识别方案与配置，只是录音放在浏览器里：
+点击输入框右侧麦克风按钮开始录音，再点一次停止，浏览器把 16 kHz 单声道 WAV
+POST 到 `/api/voice/transcribe`，识别结果插入输入框光标处。
+
+识别引擎与扩展一致（配置文件 `~/.fool/voice.json`，或 `$FOOL_CONFIG_DIR/voice.json`）：
+
+1. **sherpa-onnx + SenseVoice（默认，离线）**：首次使用时自动把 Python 运行时
+   （`sherpa-onnx` / `sherpa-onnx-core` 轮子，约 17 MB）和 SenseVoice int8 模型
+   （约 237 MB）下载到 `~/.fool/voice/`，之后完全离线；
+2. **`asr` 在线接口**：配置了 `asr` 且离线模型未就绪时，调用任意 OpenAI 兼容的
+   `/audio/transcriptions` 接口；
+3. **Windows 自带识别**：`engine: "sapi"`，或没有离线模型/在线配置且关闭下载时，
+   回退到 `System.Speech`。
+
+`voice.json` 字段与扩展版本兼容：
+
+```json
+{
+  "language": "zh",
+  "engine": "auto",
+  "sherpa": {
+    "modelDir": "~/.fool/voice/models/sense-voice",
+    "runtimeDir": "~/.fool/voice/runtime",
+    "numThreads": 2,
+    "download": true
+  },
+  "asr": {
+    "baseUrl": "https://api.openai.com/v1",
+    "apiKey": "sk-...",
+    "model": "whisper-1"
+  }
+}
+```
+
+浏览器需要通过 `localhost` / `127.0.0.1` 或 HTTPS 打开才能获得麦克风权限；
+识别服务通过 SSE 推送 `voice_state`（`loading` / `transcribing` + `detail`）、
+`voice_text`、`voice_error`、`voice_done` 事件。
 
 > ⚠️ 网页版把拥有文件读写和命令执行能力的 agent 暴露成了 HTTP 接口。
 > 默认只绑定 `127.0.0.1`，不要在没有额外鉴权和容器隔离的情况下改成 `0.0.0.0`。
@@ -522,6 +565,7 @@ src/memory.py           长期记忆：跨会话的偏好与项目约定
 src/compress.py         上下文压缩：瘦身旧工具输出 + 成对丢弃旧轮次
 src/confirm.py          跨进程确认通道：子 agent 通过它问用户
 src/web_server.py       浏览器对话框后端：标准库 HTTP + SSE 进度流 + 确认往返
+src/voice.py            语音输入后端：voice.json、离线 sherpa-onnx / 在线 ASR / Windows SAPI
 web/
   index.html            对话框页面
   style.css             样式（深色主题、移动端适配）
@@ -540,7 +584,8 @@ tests/
   test_compress.py      上下文压缩：瘦身、成对丢弃、API 不变量校验
   test_subagent.py      子 agent：确认通道、权限、深度限制
   test_qiangpiao_skill.py  12306 技能：站名解析、席位归一化、离线解析
-  test_web.py           on_event 事件契约 + HTTP/SSE 接口
+  test_web.py           on_event 事件契约 + HTTP/SSE 接口 + 语音上传接口
+  test_voice.py         语音输入：配置、引擎选择、模型下载、WAV 解析与识别分发
   test_webapp.py        前端渲染（node + 最小 DOM，缺 node 时跳过）
   test_markdown.py      Markdown 渲染器测试（调用 node，缺 node 时跳过）
   test_config.py        .env 解析与客户端构造
@@ -633,6 +678,10 @@ python -m unittest tests.test_live -v
   压不动（比如一条消息就超限）还是直接报错。
 - 部分兼容网关不支持 `stream` 参数（返回 400），这时会自动退回一次性调用：
   功能不受影响，但终端上要等整轮生成完才一次性显示。
+- 语音输入首次使用需要联网下载离线运行时与模型（约 17 MB + 237 MB）；
+  离线模型下载源为 `hf-mirror.com`，失败自动回退 `huggingface.co`。
+  浏览器录音依赖 Web Audio API（AudioContext），需要麦克风权限；Linux 上若使用
+  `sapi` 引擎会不可用，请使用默认的 sherpa 或配置 `asr`。
 
 ---
 

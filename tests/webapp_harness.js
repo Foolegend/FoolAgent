@@ -155,7 +155,7 @@ const events = JSON.parse(process.argv[3] || "[]");
 
 const document = buildDocument([
   "messages", "input", "send", "reset", "status", "model-line", "workspace",
-  "mode",
+  "mode", "voice", "hint-text",
 ]);
 
 const localStorage = {

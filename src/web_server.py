@@ -17,6 +17,7 @@
     POST /api/reset      清空某个会话的上下文
     POST /api/session/title   给会话改名（空标题 = 恢复自动命名）
     POST /api/session/delete  删除会话（支持批量）
+    POST /api/voice/transcribe  上传 WAV，SSE 推送识别进度与结果
 
 安全提示：这个服务把拥有文件读写 / 命令执行能力的 agent 暴露成了 HTTP 接口，
 默认只绑定 127.0.0.1。不要在没有额外鉴权和隔离的情况下改成 0.0.0.0。
@@ -26,7 +27,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -41,17 +44,20 @@ try:
     import mini_agent
     import sessions
     import confirm
+    import voice
 except ImportError:  # pragma: no cover - 直接运行时走这里
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import mini_agent
     import sessions
     import confirm
+    import voice
 
 
 ROOT = Path(__file__).resolve().parents[1]
 WEB_ROOT = ROOT / "web"
 
 MAX_BODY = 1_000_000        # 单次请求体上限，防止被塞爆内存
+MAX_VOICE_BODY = 12_000_000 # 语音 WAV 上限：约 6 分钟 16 kHz 单声道
 MAX_SESSIONS = 200          # 内存里最多保留多少个会话
 CONFIRM_TIMEOUT = 180       # 等用户点确认的最长秒数
 CONFIRM_PING = 15           # 等待期间每多少秒探一次连接还在不在
@@ -336,11 +342,17 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             self.send_json(403, {"error": "跨源请求被拒绝"})
             return
         content_type = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        path = urlsplit(self.path).path
+        if path == "/api/voice/transcribe":
+            if content_type not in ("audio/wav", "audio/x-wav", "audio/wave"):
+                self.send_json(415, {"error": "Content-Type 必须是 audio/wav"})
+                return
+            self.handle_voice_transcribe()
+            return
         if content_type != "application/json":
             self.send_json(415, {"error": "Content-Type 必须是 application/json"})
             return
 
-        path = urlsplit(self.path).path
         if path == "/api/chat":
             self.handle_chat()
         elif path == "/api/confirm":
@@ -404,6 +416,83 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             if session is not None:
                 session.title = title
         self.send_json(200, {"ok": True, "title": title})
+
+    def handle_voice_transcribe(self) -> None:
+        """接收浏览器录好的 WAV，用当前语音方案识别后通过 SSE 返回。
+
+        事件：voice_state（loading / transcribing + detail）、voice_text、
+        voice_error、voice_done。下载离线模型时也会推 voice_state 进度。
+        """
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self.send_json(400, {"error": "Content-Length 不合法"})
+            return
+        if length <= 44:
+            self.send_json(400, {"error": "没有收到音频数据"})
+            return
+        if length > MAX_VOICE_BODY:
+            self.send_json(413, {"error": "音频过大"})
+            return
+        body = self.rfile.read(length)
+        if body[:4] != b"RIFF" or body[8:12] != b"WAVE":
+            self.send_json(400, {"error": "音频必须是 WAV 格式"})
+            return
+
+        self.send_response(200)
+        for name, value in SSE_HEADERS.items():
+            self.send_header(name, value)
+        self.end_headers()
+
+        def emit(payload: dict) -> None:
+            data = json.dumps(payload, ensure_ascii=False, default=str)
+            try:
+                self.wfile.write(f"data: {data}\n\n".encode("utf-8"))
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                self.close_connection = True
+
+        tmp_path = ""
+        try:
+            fd, tmp_path = tempfile.mkstemp(prefix="fool-voice-", suffix=".wav")
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(body)
+            config = voice.load_voice_config()
+            if config.get("error"):
+                sys.stderr.write(f"[voice] {config['error']}\n")
+
+            def on_status(detail: str) -> None:
+                state = "loading" if "下载" in detail else "transcribing"
+                emit({"type": "voice_state", "state": state, "detail": detail})
+
+            def on_progress(info: dict) -> None:
+                message = info.get("message") if isinstance(info, dict) else ""
+                if message:
+                    emit({
+                        "type": "voice_state",
+                        "state": "loading",
+                        "detail": str(message),
+                    })
+
+            text = voice.transcribe_file(
+                tmp_path,
+                config,
+                {"on_status": on_status, "on_progress": on_progress},
+            )
+            if text and text.strip():
+                emit({"type": "voice_text", "text": text.strip()})
+            else:
+                emit({"type": "voice_error", "message": "没有识别到语音内容。"})
+        except Exception as exc:  # noqa: BLE001 - 任何识别失败都要回给前端
+            emit({"type": "voice_error", "message": str(exc)})
+        finally:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            emit({"type": "voice_done"})
+            self.close_connection = True
 
     def handle_session_delete(self) -> None:
         """删除一个或多个会话：内存和磁盘一起清掉。"""
