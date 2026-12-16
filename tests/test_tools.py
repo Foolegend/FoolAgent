@@ -239,6 +239,43 @@ class BashToolTest(SandboxTestCase):
         self.assertFalse(result.startswith("错误："), result)
         self.assertTrue(result.strip())
 
+    def test_bash_allows_cd_inside_sandbox(self) -> None:
+        sub = self.root / "sub"
+        sub.mkdir()
+        (sub / "ok.txt").write_text("inside", encoding="utf-8")
+        result = mini_agent.tool_bash("cd sub && cat ok.txt")
+        self.assertIn("inside", result)
+
+    def test_bash_rejects_bare_cd(self) -> None:
+        result = mini_agent.tool_bash("cd")
+        self.assertIn("cd 需要指定", result)
+
+    def test_bash_rejects_cd_outside_sandbox(self) -> None:
+        result = mini_agent.tool_bash("cd ..")
+        self.assertIn("路径越界", result)
+
+    def test_bash_rejects_cd_variable_expansion(self) -> None:
+        result = mini_agent.tool_bash("cd $HOME")
+        self.assertIn("变量展开", result)
+
+    def test_bash_allows_rm_inside_sandbox(self) -> None:
+        (self.root / "junk.txt").write_text("x", encoding="utf-8")
+        result = mini_agent.tool_bash("rm junk.txt")
+        self.assertFalse((self.root / "junk.txt").exists(), result)
+
+    def test_bash_rejects_rm_outside_sandbox(self) -> None:
+        result = mini_agent.tool_bash("rm ../secret.txt")
+        self.assertIn("路径越界", result)
+
+    def test_bash_rejects_rm_workspace_root(self) -> None:
+        result = mini_agent.tool_bash("rm -rf .")
+        self.assertIn("工作区根目录", result)
+        self.assertTrue(self.root.is_dir())
+
+    def test_bash_rejects_rm_variable_expansion(self) -> None:
+        result = mini_agent.tool_bash("rm $HOME/file")
+        self.assertIn("变量展开", result)
+
     # ── 白名单参数越权（命令名在白名单里，参数却能拉起别的程序）──
 
     def test_bash_rejects_find_exec(self) -> None:

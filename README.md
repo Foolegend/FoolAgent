@@ -13,9 +13,9 @@
 
 ```bash
 # .env（已被 .gitignore 忽略，模板见 .env.example）
-INVEST_ANTHROPIC_BASE_URL=https://api.minimax.cn/anthropic
-INVEST_ANTHROPIC_AUTH_TOKEN=sk-xxx
-INVEST_ANTHROPIC_MODEL=MiniMax-M3.1-Flash
+FOOL_ANTHROPIC_BASE_URL=https://api.minimax.cn/anthropic
+FOOL_ANTHROPIC_AUTH_TOKEN=sk-xxx
+FOOL_ANTHROPIC_MODEL=MiniMax-M3.1-Flash
 ```
 
 ```bash
@@ -99,15 +99,15 @@ pip install -r requirements.txt
 ### 配置读取顺序
 
 `.env` 的查找顺序是 `ANTHROPIC_ENV_FILE` > 当前目录 > 仓库根目录；
-**环境变量优先级高于 `.env`**，所以 CI 里直接 `export INVEST_ANTHROPIC_MODEL=...` 就能覆盖。
+**环境变量优先级高于 `.env`**，所以 CI 里直接 `export FOOL_ANTHROPIC_MODEL=...` 就能覆盖。
 
-支持的键（`INVEST_` 前缀优先，其次兼容标准 Anthropic 变量名）：
+支持的键（`FOOL_` 前缀优先，其次兼容标准 Anthropic 变量名）：
 
 | 变量                                                                               | 作用         | 默认值                   |
 | ---------------------------------------------------------------------------------- | ------------ | ------------------------ |
-| `INVEST_ANTHROPIC_BASE_URL` / `ANTHROPIC_BASE_URL`                             | 兼容网关地址 | 无（不设置则走官方 API） |
-| `INVEST_ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY` | 鉴权 token   | 无                       |
-| `INVEST_ANTHROPIC_MODEL` / `INVEST_ANTHROPIC_DEFAULT_SONNET_MODEL`             | 模型 ID      | `claude-sonnet-4-5`    |
+| `FOOL_ANTHROPIC_BASE_URL` / `ANTHROPIC_BASE_URL`                             | 兼容网关地址 | 无（不设置则走官方 API） |
+| `FOOL_ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY` | 鉴权 token   | 无                       |
+| `FOOL_ANTHROPIC_MODEL` / `FOOL_ANTHROPIC_DEFAULT_SONNET_MODEL`             | 模型 ID      | `claude-sonnet-4-5`    |
 
 ### 客户端
 
@@ -304,6 +304,7 @@ python src/memory.py clear --yes
 | --------------------------------------------------------------- | ----------- | ---------------------------------------------- | ----------------------------- |
 | [`fibonacci-bignum`](./.fool/skills/fibonacci-bignum/SKILL.md) | `skills/` | 大整数斐波那契（原 Java 实现的唯一存活形态）   | 纯标准库                      |
 | [`qiangpiao-12306`](./.fool/skills/qiangpiao-12306/SKILL.md)   | `skills/` | 12306 余票查询 / 抢票                          | 查询纯标准库；抢票需 selenium |
+| [`weather`](./.fool/skills/weather/SKILL.md)                   | `skills/` | 天气预报（气温 / 降水 / 风力 / 紫外线）        | 纯标准库                      |
 | [`sub-agent`](./.fool/agents/sub-agent/AGENT.md)               | `agents/` | 被派出去干活的独立 worker（人格 + 工具白名单） | 纯标准库                      |
 
 ## 操作确认
@@ -644,6 +645,7 @@ tests/
 .fool/skills/
   fibonacci-bignum/     领域技能：大整数斐波那契（原 Java 实现的唯一存活形态，见文末）
   qiangpiao-12306/      领域技能：12306 余票查询 / 抢票
+  weather/              领域技能：天气预报（Open-Meteo，按 IP 或城市名定位）
 .fool/agents/
   sub-agent/            agent 定义：人格 + 工具白名单（AGENT.md）
 ```
@@ -712,8 +714,8 @@ schema 和系统提示词全部保持原样。
 python -m unittest discover -s tests -v
 ```
 
-真实 API 集成测试需要凭据（读 `.env` 里的 `INVEST_ANTHROPIC_AUTH_TOKEN` /
-`INVEST_ANTHROPIC_BASE_URL` / `INVEST_ANTHROPIC_MODEL`），没配置就自动跳过：
+真实 API 集成测试需要凭据（读 `.env` 里的 `FOOL_ANTHROPIC_AUTH_TOKEN` /
+`FOOL_ANTHROPIC_BASE_URL` / `FOOL_ANTHROPIC_MODEL`），没配置就自动跳过：
 
 ```bash
 python -m unittest tests.test_live -v

@@ -105,7 +105,7 @@ def step_check() -> bool:
     print(f"  AUTH_TOKEN    {mask(mini_agent.AUTH_TOKEN or '')}")
 
     if not mini_agent.AUTH_TOKEN:
-        print(fail("缺少凭据：请在 .env 里设置 INVEST_ANTHROPIC_AUTH_TOKEN"))
+        print(fail("缺少凭据：请在 .env 里设置 FOOL_ANTHROPIC_AUTH_TOKEN"))
         return False
     print(ok("凭据已配置"))
 

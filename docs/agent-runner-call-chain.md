@@ -149,7 +149,7 @@ model         = agent.model or MODEL
 - **上下文是空的**：`history=[]`（`src/agent_runner.py:107`），父的对话子 agent 看不到。
 - **人格**：system prompt = 人格正文 + 工具说明块 + 长期记忆 + agent 索引 + 技能索引 + 工作原则
   （`build_system_prompt()`，`src/mini_agent.py:1034`）。记忆/索引是**每次调用现取**的。
-- **模型**：`agent.model` 为空则用全局 `MODEL`（`.env` 的 `INVEST_ANTHROPIC_MODEL`，默认 `claude-sonnet-4-5`）。
+- **模型**：`agent.model` 为空则用全局 `MODEL`（`.env` 的 `FOOL_ANTHROPIC_MODEL`，默认 `claude-sonnet-4-5`）。
 - **client**：子进程自己 `mini_agent._build_client()`（子进程 cwd=沙箱根，
   `.env` 由 `_find_dotenv()` 找到：先 `ANTHROPIC_ENV_FILE`，再 `cwd/.env`，再仓库根 `.env`）。
   官方 `anthropic` SDK 装了用它，没装用标准库兼容客户端 `AnthropicCompatClient`（同一个 Messages API）。
@@ -197,7 +197,7 @@ confirm.ask(addr, "write", {...})  ──►  ConfirmServer._handle()
 | `DAYU_CONFIRM_ADDR` | `confirm.ADDR_ENV` | 确认服务地址，父 → 子 → 孙逐级继承 |
 | `DAYU_SUBAGENT_DEPTH` | `agent_runner.DEPTH_ENV` | 嵌套深度计数，`MAX_DEPTH = 2` |
 | `DAYU_ASSUME_YES` | `mini_agent.ASSUME_YES_ENV` | 非交互终端下父进程自动放行（**`agent_runner` 不认这个变量**，见风险 R3） |
-| `INVEST_ANTHROPIC_BASE_URL` / `INVEST_ANTHROPIC_AUTH_TOKEN` / `INVEST_ANTHROPIC_MODEL` | `.env` | 模型接入 |
+| `FOOL_ANTHROPIC_BASE_URL` / `FOOL_ANTHROPIC_AUTH_TOKEN` / `FOOL_ANTHROPIC_MODEL` | `.env` | 模型接入 |
 
 | 常量 | 值 | 位置 |
 |---|---|---|

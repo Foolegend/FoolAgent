@@ -3,7 +3,7 @@
 本机没装 anthropic SDK、也没网络装，所以这里用标准库 urllib 实现一个
 最小 Anthropic 兼容客户端，只为验证 run_agent 的请求/响应处理是否正确。
 
-跳过条件：没有配置 INVEST_ANTHROPIC_AUTH_TOKEN（或没有 .env）。
+跳过条件：没有配置 FOOL_ANTHROPIC_AUTH_TOKEN（或没有 .env）。
 用法：
     python -m unittest tests.test_live -v
 """
@@ -46,12 +46,12 @@ def _setting(name: str, default: Optional[str] = None) -> Optional[str]:
     return os.environ.get(name) or DOTENV.get(name) or default
 
 
-TOKEN = _setting("INVEST_ANTHROPIC_AUTH_TOKEN")
-BASE_URL = _setting("INVEST_ANTHROPIC_BASE_URL", "https://api.minimax.cn/anthropic")
-MODEL = _setting("INVEST_ANTHROPIC_MODEL", "MiniMax-M3.1-Flash")
+TOKEN = _setting("FOOL_ANTHROPIC_AUTH_TOKEN")
+BASE_URL = _setting("FOOL_ANTHROPIC_BASE_URL", "https://api.minimax.cn/anthropic")
+MODEL = _setting("FOOL_ANTHROPIC_MODEL", "MiniMax-M3.1-Flash")
 
 
-@unittest.skipUnless(TOKEN, "未配置 INVEST_ANTHROPIC_AUTH_TOKEN，跳过真实 API 测试")
+@unittest.skipUnless(TOKEN, "未配置 FOOL_ANTHROPIC_AUTH_TOKEN，跳过真实 API 测试")
 class LiveApiTest(unittest.TestCase):
     """真跑一次，确认请求格式和响应处理都对。"""
 

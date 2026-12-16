@@ -139,13 +139,13 @@ def _first_setting(*names):
 
 
 MODEL = (
-    _setting("INVEST_ANTHROPIC_MODEL")
-    or _setting("INVEST_ANTHROPIC_DEFAULT_SONNET_MODEL")
+    _setting("FOOL_ANTHROPIC_MODEL")
+    or _setting("FOOL_ANTHROPIC_DEFAULT_SONNET_MODEL")
     or "claude-sonnet-4-5"
 )
-BASE_URL = _setting("INVEST_ANTHROPIC_BASE_URL") or _setting("ANTHROPIC_BASE_URL")
+BASE_URL = _setting("FOOL_ANTHROPIC_BASE_URL") or _setting("ANTHROPIC_BASE_URL")
 AUTH_TOKEN, AUTH_TOKEN_SOURCE = _first_setting(
-    "INVEST_ANTHROPIC_AUTH_TOKEN",
+    "FOOL_ANTHROPIC_AUTH_TOKEN",
     "ANTHROPIC_AUTH_TOKEN",
     "ANTHROPIC_API_KEY",
 )
@@ -164,7 +164,7 @@ BASH_WHITELIST = {
     "python", "python3", "pip", "pytest",
     "ls", "cat", "head", "tail", "wc", "grep", "find",
     "git", "make", "npm", "pnpm", "node",
-    "df", "du", "ps", "echo", "date", "pwd",
+    "df", "du", "ps", "echo", "date", "pwd", "cd", "rm",
 }
 
 # 白名单命令自己带"能执行白名单外的程序"的参数。只看命令名是不够的：
@@ -283,7 +283,7 @@ def _build_client():
     if Anthropic is not None:
         if not AUTH_TOKEN:
             raise RuntimeError(
-                "未配置模型凭据：请在 .env 中设置 INVEST_ANTHROPIC_AUTH_TOKEN，"
+                "未配置模型凭据：请在 .env 中设置 FOOL_ANTHROPIC_AUTH_TOKEN，"
                 "或导出 ANTHROPIC_API_KEY"
             )
         kwargs = {}
@@ -299,8 +299,8 @@ def _build_client():
 
     if not AUTH_TOKEN or not BASE_URL:
         raise RuntimeError(
-            "未配置模型凭据：请在 .env 中设置 INVEST_ANTHROPIC_BASE_URL 和 "
-            "INVEST_ANTHROPIC_AUTH_TOKEN（或安装 anthropic SDK 并导出 ANTHROPIC_API_KEY）"
+            "未配置模型凭据：请在 .env 中设置 FOOL_ANTHROPIC_BASE_URL 和 "
+            "FOOL_ANTHROPIC_AUTH_TOKEN（或安装 anthropic SDK 并导出 ANTHROPIC_API_KEY）"
         )
     return AnthropicCompatClient(AUTH_TOKEN, BASE_URL)
 
@@ -685,11 +685,62 @@ def _check_git_args(tokens):
     return None
 
 
+def _check_cd_args(tokens):
+    """cd 只能切到沙箱内已存在的目录；空参/选项/变量展开都不允许。"""
+    args = [
+        token for token in tokens[1:]
+        if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", token)
+    ]
+    if not args:
+        return "错误：cd 需要指定沙箱内的目录（每次都从工作目录开始执行）"
+    if len(args) != 1:
+        return "错误：cd 只接受一个目录参数"
+    target = args[0]
+    if target.startswith("-"):
+        return f"错误：不允许 'cd {target}'，请直接写目标目录"
+    if "$" in target or _ENV_VAR_RE.search(target):
+        return f"错误：路径 {target} 含变量展开，无法确认是否越界，请改用沙箱内的相对路径"
+    resolved = _resolve_path(target)
+    if resolved is None:
+        return f"错误：路径越界 {target}"
+    if not resolved.is_dir():
+        return f"错误：目录不存在 {target}"
+    return None
+
+
+def _check_rm_args(tokens):
+    """rm 只能删工作区里的路径，且不允许把工作区根目录整个删掉。"""
+    targets = []
+    end_options = False
+    for token in tokens[1:]:
+        if not end_options and token == "--":
+            end_options = True
+            continue
+        if not end_options and token.startswith("-"):
+            continue
+        targets.append(token)
+
+    root = WORKSPACE.resolve()
+    for target in targets:
+        if "$" in target or _ENV_VAR_RE.search(target):
+            return f"错误：路径 {target} 含变量展开，无法确认是否越界，请改用沙箱内的相对路径"
+        resolved = _resolve_path(target)
+        if resolved is None:
+            return f"错误：路径越界 {target}"
+        if resolved == root:
+            return f"错误：不允许删除工作区根目录 {target}"
+    return None
+
+
 def _check_command_arguments(base, tokens):
     """检查白名单命令的参数是否越权。返回错误信息，None 表示通过。"""
     for arg in tokens[1:]:
         if arg in FORBIDDEN_ARGS.get(base, ()):
             return f"错误：不允许 '{base} {arg}'，它能执行白名单外的程序"
+    if base == "cd":
+        return _check_cd_args(tokens)
+    if base == "rm":
+        return _check_rm_args(tokens)
     if base == "git":
         return _check_git_args(tokens)
     return None
