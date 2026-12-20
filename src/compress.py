@@ -41,6 +41,79 @@ def estimate_chars(messages) -> int:
     return total
 
 
+def estimate_text_tokens(text) -> int:
+    """不依赖 tokenizer 的粗略 token 估算。
+
+    CJK 等非 ASCII 字符按 1 字符 1 token（偏保守），ASCII 连续字母/数字
+    按约 4 字符 1 token，标点和换行各算 1 token。真实值以 API 返回的
+    usage.input_tokens 为准，这里主要用于新增内容的增量估算和兜底。
+    """
+    if not text:
+        return 0
+    total = 0
+    run = 0
+    for ch in str(text):
+        if ord(ch) < 128:
+            if ch.isalnum() or ch in " \t_-./":
+                run += 1
+                continue
+            if run:
+                total += (run + 3) // 4
+                run = 0
+            total += 1
+        else:
+            if run:
+                total += (run + 3) // 4
+                run = 0
+            total += 1
+    if run:
+        total += (run + 3) // 4
+    return total
+
+
+def _block_tokens(block) -> int:
+    if isinstance(block, str):
+        return estimate_text_tokens(block)
+    if not isinstance(block, dict):
+        return estimate_text_tokens(str(block))
+    btype = block.get("type")
+    if btype == "text":
+        return 1 + estimate_text_tokens(block.get("text") or "")
+    if btype == "thinking":
+        return 1 + estimate_text_tokens(block.get("thinking") or "")
+    if btype == "tool_use":
+        args = json.dumps(block.get("input") or {}, ensure_ascii=False, default=str)
+        return (
+            6
+            + estimate_text_tokens(block.get("name") or "")
+            + estimate_text_tokens(args)
+        )
+    if btype == "tool_result":
+        content = block.get("content")
+        if isinstance(content, list):
+            inner = sum(_block_tokens(item) for item in content)
+        else:
+            inner = estimate_text_tokens(content or "")
+        return 4 + inner
+    return estimate_text_tokens(json.dumps(block, ensure_ascii=False, default=str))
+
+
+def estimate_tokens(messages) -> int:
+    """估算消息列表的 token 数（不精确，用于压缩判断时的近似值）。"""
+    total = 0
+    for message in messages:
+        if not isinstance(message, dict):
+            total += estimate_text_tokens(str(message))
+            continue
+        total += 4  # role 和消息结构开销
+        content = message.get("content")
+        if isinstance(content, str):
+            total += estimate_text_tokens(content)
+        elif isinstance(content, list):
+            total += sum(_block_tokens(block) for block in content)
+    return total
+
+
 def _copy_messages(messages) -> list:
     """浅拷贝一层：消息 dict 和 content 列表各复制一份，块本身共用。"""
     copied = []
@@ -141,10 +214,10 @@ def _oldest_droppable(items, protected):
     return None
 
 
-def _drop_until(items, target_chars, keep_recent) -> list:
+def _drop_until(items, target, keep_recent, measure=estimate_chars) -> list:
     """成对丢弃最旧的轮次，直到体积达标（或没有可丢的了）。"""
     result = list(items)
-    while estimate_chars(result) > target_chars:
+    while measure(result) > target:
         protected = _protected_start(result, keep_recent)
         index = _oldest_droppable(result, protected)
         if index is None:
@@ -159,10 +232,12 @@ def _drop_until(items, target_chars, keep_recent) -> list:
     return result
 
 
-def compress_messages(messages, max_chars, keep_recent=DEFAULT_KEEP_RECENT,
-                      keep_head=DEFAULT_KEEP_HEAD, tail_head=0) -> list:
-    """把消息历史压到 max_chars 以内。返回新列表，不改原列表。
+def compress_messages(messages, max_chars=None, keep_recent=DEFAULT_KEEP_RECENT,
+                      keep_head=DEFAULT_KEEP_HEAD, tail_head=0,
+                      max_tokens=None) -> list:
+    """把消息历史压到上限以内。返回新列表，不改原列表。
 
+    给了 max_tokens 就按 token 估算压缩，否则按 max_chars 字符数压缩。
     顺序很重要：
       1. 先瘦身**旧**的工具输出（保留最近几轮原样）——这一步通常就够了，
          而且保住了最多的上下文。
@@ -172,28 +247,37 @@ def compress_messages(messages, max_chars, keep_recent=DEFAULT_KEEP_RECENT,
     反过来做就蠢了：先丢旧的，正好把刚瘦身的那部分丢掉，
     却把体积最大的受保护轮次原样留下。
     """
+    if max_tokens is not None:
+        limit = max_tokens
+        measure = estimate_tokens
+    else:
+        if max_chars is None:
+            raise ValueError("必须提供 max_chars 或 max_tokens")
+        limit = max_chars
+        measure = estimate_chars
+
     items = _copy_messages(messages)
-    if estimate_chars(items) <= max_chars:
+    if measure(items) <= limit:
         return items
 
     # 1. 旧的工具输出瘦身
     protected = _protected_start(items, keep_recent)
     items = _shrink_tool_results(items, protected, keep_head)
-    if estimate_chars(items) <= max_chars:
+    if measure(items) <= limit:
         return items
 
     # 2. 还不够，最近几轮也瘦身（只留占位说明）
     items = _shrink_tool_results(items, len(items), tail_head, start=protected)
-    if estimate_chars(items) <= max_chars:
+    if measure(items) <= limit:
         return items
 
     # 3. 还不够，从最旧开始成对丢弃整轮
-    items = _drop_until(items, max_chars, keep_recent)
-    if estimate_chars(items) <= max_chars:
+    items = _drop_until(items, limit, keep_recent, measure)
+    if measure(items) <= limit:
         return items
 
     # 4. 连最近几轮也保不住的话，全丢——能留多少留多少
-    return _drop_until(items, max_chars, 0)
+    return _drop_until(items, limit, 0, measure)
 
 
 def check_invariants(messages) -> list:

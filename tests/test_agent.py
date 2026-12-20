@@ -67,6 +67,21 @@ class AgentLoopTest(unittest.TestCase):
     def _restore_workspace(self) -> None:
         mini_agent.WORKSPACE = self._original_workspace
 
+    def test_context_tokens_use_exact_anchor_plus_delta(self) -> None:
+        prefix = [
+            {"role": "user", "content": "任务"},
+            {"role": "assistant", "content": [text_block("说明")]},
+        ]
+        extra = [{
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "中" * 100}],
+        }]
+        tokens = mini_agent._estimate_context_tokens(prefix + extra, (1000, 2))
+        self.assertGreater(tokens, 1000)
+        self.assertLess(tokens, 1200)
+        # 没有锚点时退回纯本地估算
+        self.assertGreater(mini_agent._estimate_context_tokens(prefix + extra), 0)
+
     def test_single_turn_returns_text(self) -> None:
         client = FakeClient([FakeResponse([text_block("你好")], "end_turn")])
         result = mini_agent.run_agent("hi", client=client, verbose=False)

@@ -188,6 +188,8 @@ CONFIG_HINT = (
     "改完重启服务。"
 )
 MAX_CONTEXT_CHARS = _positive_int_setting("FOOL_MAX_CONTEXT_CHARS", 600_000)
+# 设置了就用 token 上限（优先于字符上限）；0 表示未启用，沿用字符上限
+MAX_CONTEXT_TOKENS = _positive_int_setting("FOOL_MAX_CONTEXT_TOKENS", 0)
 MAX_BASH_OUTPUT = 20000         # 单次输出上限，防止撑爆上下文
 MAX_DENIALS = 3                 # 用户连续拒绝几次后，提醒模型别再死磕这个方向
 ASSUME_YES_ENV = "DAYU_ASSUME_YES"   # 无头运行时显式放行有副作用的操作
@@ -257,7 +259,9 @@ class AnthropicCompatClient:
         with self._open(payload) as response:
             data = json.loads(response.read().decode("utf-8", "replace"))
         return _ApiResponse(
-            content=data.get("content") or [], stop_reason=data.get("stop_reason")
+            content=data.get("content") or [],
+            stop_reason=data.get("stop_reason"),
+            usage=data.get("usage"),
         )
 
     def _open(self, payload, stream=False):
@@ -305,9 +309,10 @@ class AnthropicCompatClient:
 class _ApiResponse:
     """和 anthropic SDK 的响应对象保持同样的字段。"""
 
-    def __init__(self, content, stop_reason):
+    def __init__(self, content, stop_reason, usage=None):
         self.content = content
         self.stop_reason = stop_reason
+        self.usage = usage
 
 
 def model_config_error():
@@ -493,7 +498,8 @@ class _StreamAssembler:
         if etype == "message_start":
             message = _block_field(event, "message") or {}
             self.stop_reason = _block_field(message, "stop_reason")
-            self.usage = _block_field(message, "usage")
+            usage = _block_field(message, "usage")
+            self.usage = _to_dict(usage) if usage is not None else None
 
         elif etype == "content_block_start":
             index = _block_field(event, "index") or 0
@@ -534,6 +540,14 @@ class _StreamAssembler:
             stop_reason = _block_field(delta, "stop_reason")
             if stop_reason:
                 self.stop_reason = stop_reason
+            usage = _block_field(event, "usage")
+            if usage:
+                update = _to_dict(usage)
+                base = dict(self.usage) if isinstance(self.usage, dict) else {}
+                base.update(
+                    {key: value for key, value in update.items() if value is not None}
+                )
+                self.usage = base
 
         return None
 
@@ -561,7 +575,9 @@ class _StreamAssembler:
         for index in list(self._order):
             self._finalize_json(index)  # 有些网关不发 content_block_stop
         content = [self._blocks[index] for index in self._order if index in self._blocks]
-        return _ApiResponse(content=content, stop_reason=self.stop_reason)
+        return _ApiResponse(
+            content=content, stop_reason=self.stop_reason, usage=self.usage
+        )
 
 
 def _to_dict(value):
@@ -1324,6 +1340,43 @@ def _estimate_chars(messages):
     return total
 
 
+def _usage_int(usage, name):
+    value = usage.get(name) if isinstance(usage, dict) else getattr(usage, name, None)
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _response_usage_tokens(response):
+    """取响应的 (输入 token 总数, 输出 token 数)；没有 usage 返回 (None, None)。"""
+    usage = getattr(response, "usage", None)
+    if usage is None:
+        return None, None
+    input_tokens = _usage_int(usage, "input_tokens")
+    if input_tokens is not None:
+        # 开了 prompt cache 时 input_tokens 不含缓存部分，要一起算进上下文
+        for name in ("cache_creation_input_tokens", "cache_read_input_tokens"):
+            extra = _usage_int(usage, name)
+            if extra:
+                input_tokens += extra
+    return input_tokens, _usage_int(usage, "output_tokens")
+
+
+def _estimate_context_tokens(messages, anchor=None):
+    """估算当前上下文 token 数。
+
+    anchor 是 (精确 token 数, 对应消息条数)：上一轮响应 usage.input_tokens
+    给出了当时请求的精确值，之后新增的消息（工具结果等）用本地估算补上。
+    没有锚点时退回纯本地估算。
+    """
+    if anchor is not None:
+        base, prefix_len = anchor
+        if 0 <= prefix_len <= len(messages):
+            return base + compress.estimate_tokens(messages[prefix_len:])
+    return compress.estimate_tokens(messages)
+
+
 def _block_field(block, name, default=None):
     """兼容 SDK 的对象式 block 和测试里的字典式 block。"""
     if isinstance(block, dict):
@@ -1448,6 +1501,8 @@ def run_agent(
     printed = {"text": False}
     # 用户连续拒绝了几次——被拒多了要让模型换个方向，别死磕
     denied = {"count": 0}
+    # 上一轮响应的精确 token 锚点：(总 token 数, 对应消息条数)
+    token_anchor = None
 
     def handle_delta(kind, text):
         """处理一段增量文本：终端直接打印，Web 端转成事件。"""
@@ -1467,25 +1522,43 @@ def run_agent(
 
         # 上下文超限就压缩：先瘦身旧工具输出，不够再成对丢弃旧轮次。
         # 不做模型摘要——那会丢信息还多一次 API 调用（见 compress.py 的说明）。
-        if _estimate_chars(messages) > MAX_CONTEXT_CHARS:
-            compressed = compress.compress_messages(messages, MAX_CONTEXT_CHARS)
+        # 设置了 FOOL_MAX_CONTEXT_TOKENS 时按 token 判断（优先），否则按字符数。
+        if MAX_CONTEXT_TOKENS > 0:
+            used = _estimate_context_tokens(messages, token_anchor)
+            limit = MAX_CONTEXT_TOKENS
+            unit = "token"
+        else:
+            used = _estimate_chars(messages)
+            limit = MAX_CONTEXT_CHARS
+            unit = "字符"
+        if used > limit:
+            if unit == "token":
+                compressed = compress.compress_messages(messages, max_tokens=limit)
+            else:
+                compressed = compress.compress_messages(messages, max_chars=limit)
             problems = compress.check_invariants(compressed)
             if problems:
                 # 压坏了就别压了，让报错逻辑接管（原来的路：让人手动处理）
                 return fail(
-                    f"上下文超过 {MAX_CONTEXT_CHARS} 字符上限，压缩后消息结构异常："
+                    f"上下文超过 {limit} {unit}上限，压缩后消息结构异常："
                     f"{problems[0]}。请手动拆分任务，或输入 /clear 清空会话。",
                 )
             messages[:] = compressed
+            token_anchor = None
+            after = (
+                _estimate_context_tokens(messages)
+                if unit == "token" else _estimate_chars(messages)
+            )
             if verbose:
-                print(f"  （上下文已压缩到 {_estimate_chars(messages)} 字符）")
-            if _estimate_chars(messages) > MAX_CONTEXT_CHARS:
+                print(f"  （上下文已压缩到 {after} {unit}）")
+            if after > limit:
                 return fail(
-                    f"上下文超过 {MAX_CONTEXT_CHARS} 字符上限，压缩后仍然超限。"
+                    f"上下文超过 {limit} {unit}上限，压缩后仍然超限。"
                     "请手动拆分任务，或输入 /clear 清空会话。",
                 )
 
         # 1. 调模型
+        request_len = len(messages)
         try:
             response = _request_model(
                 client,
@@ -1507,6 +1580,15 @@ def run_agent(
             for block in (getattr(response, "content", None) or [])
         ]
         messages.append({"role": "assistant", "content": content})
+
+        # 用响应 usage 校准上下文 token：输入 + 输出是精确值，
+        # 之后新追加的工具结果在下一轮判断时按本地估算补齐
+        input_tokens, output_tokens = _response_usage_tokens(response)
+        if input_tokens is not None:
+            if output_tokens is not None:
+                token_anchor = (input_tokens + output_tokens, len(messages))
+            else:
+                token_anchor = (input_tokens, request_len)
 
         # 中间过程也给前端看一眼：思考块、以及调用工具前说的过渡性文字。
         # 流式模式下这些内容已经作为增量实时推过了，这里不重复推。

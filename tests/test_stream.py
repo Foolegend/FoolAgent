@@ -81,6 +81,31 @@ def tool_events(
     return events
 
 
+class UsageAccountingTest(unittest.TestCase):
+    def test_stream_assembler_merges_usage(self) -> None:
+        events = text_events("ok")
+        events[0]["message"]["usage"] = {"input_tokens": 120, "output_tokens": 1}
+        events[-2]["usage"] = {"output_tokens": 35}
+        assembler = mini_agent._StreamAssembler()
+        for event in events:
+            assembler.feed(event)
+        response = assembler.response()
+        self.assertEqual(response.usage["input_tokens"], 120)
+        self.assertEqual(response.usage["output_tokens"], 35)
+
+    def test_response_usage_includes_cache_tokens(self) -> None:
+        class Usage:
+            input_tokens = 100
+            cache_creation_input_tokens = 20
+            cache_read_input_tokens = 30
+            output_tokens = 15
+
+        class Response:
+            usage = Usage()
+
+        self.assertEqual(mini_agent._response_usage_tokens(Response()), (150, 15))
+
+
 class FakeStreamMessages:
     """支持 stream=True 的假 messages 资源。"""
 

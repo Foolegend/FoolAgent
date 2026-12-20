@@ -108,6 +108,7 @@ pip install -r requirements.txt
 | `FOOL_ANTHROPIC_BASE_URL` / `ANTHROPIC_BASE_URL`                             | 兼容网关地址 | 无（不设置则走官方 API） |
 | `FOOL_ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY` | 鉴权 token   | 无                       |
 | `FOOL_ANTHROPIC_MODEL` / `FOOL_ANTHROPIC_DEFAULT_SONNET_MODEL`             | 模型 ID      | `claude-sonnet-4-5`    |
+| `FOOL_MAX_CONTEXT_TOKENS`                                                 | 上下文上限（token 数，设置后优先于字符上限） | 未设置（用字符上限） |
 | `FOOL_MAX_CONTEXT_CHARS`                                                  | 上下文上限（字符数，超了自动压缩） | `600000` |
 | `FOOL_MAX_TOKENS`                                                         | 单次模型输出上限（`max_tokens`） | `8192` |
 
@@ -728,8 +729,10 @@ python -m unittest tests.test_live -v
 - `bash` 白名单是**第一道防线**，不是强隔离。`python script.py` 能执行任意逻辑
   （脚本是 Agent 自己写的），`git`、`npm` 同样如此。
   真正的隔离要靠 Docker 或系统级沙箱。
-- 单次 bash 输出上限 20000 字符，超出截断；上下文超过 600000 字符会先尝试压缩，
-  压不动（比如一条消息就超限）还是直接报错。
+- 单次 bash 输出上限 20000 字符，超出截断；上下文超限会先尝试压缩（设置
+  `FOOL_MAX_CONTEXT_TOKENS` 按 token 判断，否则按 `FOOL_MAX_CONTEXT_CHARS`
+  字符判断），压不动（比如一条消息就超限）还是直接报错。token 判断会优先用模型
+  响应返回的 `usage.input_tokens` 精确值校准，新增工具输出用本地估算补齐。
 - 部分兼容网关不支持 `stream` 参数（返回 400），这时会自动退回一次性调用：
   功能不受影响，但终端上要等整轮生成完才一次性显示。
 - 语音输入首次使用需要联网下载离线运行时与模型（约 17 MB + 237 MB）；

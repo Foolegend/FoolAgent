@@ -98,6 +98,7 @@ class PositiveIntSettingTest(unittest.TestCase):
     def test_context_and_max_tokens_defaults_exist(self) -> None:
         self.assertGreater(mini_agent.MAX_CONTEXT_CHARS, 0)
         self.assertGreater(mini_agent.MAX_TOKENS, 0)
+        self.assertGreaterEqual(mini_agent.MAX_CONTEXT_TOKENS, 0)
 
 
 class ClientFactoryTest(unittest.TestCase):

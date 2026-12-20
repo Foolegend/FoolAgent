@@ -190,6 +190,30 @@ class DropTest(unittest.TestCase):
         self.assertGreater(compress.estimate_chars(compressed), 10)
 
 
+class TokenEstimateTest(unittest.TestCase):
+    def test_estimate_text_tokens_categories(self) -> None:
+        self.assertEqual(compress.estimate_text_tokens(""), 0)
+        # 中文按 1 字 1 token
+        self.assertEqual(compress.estimate_text_tokens("中" * 100), 100)
+        # ASCII 按约 4 字符 1 token
+        self.assertEqual(compress.estimate_text_tokens("a" * 400), 100)
+        self.assertGreater(compress.estimate_text_tokens("hello, world!"), 0)
+
+    def test_estimate_tokens_grows_with_tool_output(self) -> None:
+        small = compress.estimate_tokens(build_history(rounds=2, output_size=10))
+        large = compress.estimate_tokens(build_history(rounds=2, output_size=500))
+        self.assertGreater(large, small)
+
+    def test_compress_with_token_limit(self) -> None:
+        history = build_history(rounds=4, output_size=2000)
+        before = compress.estimate_tokens(history)
+        limit = before // 2
+        compressed = compress.compress_messages(history, max_tokens=limit)
+        self.assertLessEqual(compress.estimate_tokens(compressed), limit)
+        self.assertEqual(compress.check_invariants(compressed), [])
+        self.assertIn("已省略", json.dumps(compressed, ensure_ascii=False))
+
+
 class NoOpTest(unittest.TestCase):
     def test_short_history_untouched(self) -> None:
         history = build_history(rounds=2, output_size=10)
@@ -266,6 +290,48 @@ class AgentIntegrationTest(unittest.TestCase):
         second = client.messages.calls[1]["messages"]
         tool_result_content = second[-1]["content"][0]["content"]
         self.assertLess(len(tool_result_content), 20000)
+
+    def test_token_limit_triggers_compression_in_agent(self) -> None:
+        """设置 FOOL_MAX_CONTEXT_TOKENS 后按 token 上限触发压缩。"""
+        (self.root / "big.txt").write_text("中文内容" * 1500, encoding="utf-8")
+
+        class FakeResponse:
+            def __init__(self, content, stop_reason):
+                self.content = content
+                self.stop_reason = stop_reason
+
+        class FakeMessages:
+            def __init__(self):
+                self.calls = []
+
+            def create(self, **kwargs):
+                self.calls.append(kwargs)
+                if len(self.calls) == 1:
+                    return FakeResponse(
+                        [{"type": "tool_use", "id": "c1", "name": "read",
+                          "input": {"path": "big.txt"}}], "tool_use")
+                return FakeResponse(
+                    [{"type": "text", "text": "好了"}], "end_turn")
+
+        class FakeClient:
+            def __init__(self):
+                self.messages = FakeMessages()
+
+        original_tokens = mini_agent.MAX_CONTEXT_TOKENS
+        original_chars = mini_agent.MAX_CONTEXT_CHARS
+        mini_agent.MAX_CONTEXT_TOKENS = 800
+        mini_agent.MAX_CONTEXT_CHARS = 10_000_000
+        try:
+            client = FakeClient()
+            result = mini_agent.run_agent("干活", client=client, verbose=False)
+        finally:
+            mini_agent.MAX_CONTEXT_TOKENS = original_tokens
+            mini_agent.MAX_CONTEXT_CHARS = original_chars
+
+        self.assertEqual(result, "好了")
+        second = client.messages.calls[1]["messages"]
+        tool_result_content = second[-1]["content"][0]["content"]
+        self.assertIn("已省略", tool_result_content)
 
     def test_compression_keeps_invariants_in_agent(self) -> None:
         history = build_history(rounds=6, output_size=3000)
