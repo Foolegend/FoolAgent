@@ -73,7 +73,7 @@ except ImportError:  # 同上
 # 配置
 # ─────────────────────────────────────────────
 def _load_dotenv(path):
-    """读 .env 文件，返回 dict。不覆盖已存在的环境变量。
+    """读 .env 文件，返回 dict。
 
     只支持 KEY=VALUE（可带引号、行尾注释），够用且不引第三方依赖。
     """
@@ -122,8 +122,11 @@ DOTENV = _find_dotenv()
 
 
 def _setting(name, default=None):
-    """环境变量优先，其次 .env。"""
-    return os.environ.get(name) or DOTENV.get(name) or default
+    """配置读取顺序：.env > 环境变量 > 默认值。
+
+    .env 优先，改完文件重启即可生效；.env 里没有的键再回退到环境变量。
+    """
+    return DOTENV.get(name) or os.environ.get(name) or default
 
 
 def _first_setting(*names):
@@ -159,6 +162,13 @@ except (TypeError, ValueError):
     MODEL_TIMEOUT = 60.0
 if MODEL_TIMEOUT <= 0:
     MODEL_TIMEOUT = 60.0
+# 启动/打开页面时的连通性探测超时（秒）：尽快发现端点不可达并提示
+try:
+    PROBE_TIMEOUT = float(_setting("FOOL_MODEL_PROBE_TIMEOUT", "") or 5)
+except (TypeError, ValueError):
+    PROBE_TIMEOUT = 5.0
+if PROBE_TIMEOUT <= 0:
+    PROBE_TIMEOUT = 5.0
 
 # .env.example 里的示例值；原样保留说明用户还没改配置
 PLACEHOLDER_TOKENS = {"your-token-here", "sk-xxx", "replace-me", "changeme"}
@@ -312,16 +322,18 @@ def model_config_error():
     return None
 
 
-def _build_client():
+def _build_client(timeout=None, max_retries=None):
     """构造真实客户端。
 
     装了官方 SDK 就用 SDK（同时带 base_url 和 token），
     没装就用标准库兼容实现，两者对外接口一致。
+    timeout / max_retries 可覆盖默认值（探测时用更短的超时、不重试）。
     """
     problem = model_config_error()
     if problem:
         raise RuntimeError(problem)
 
+    timeout = MODEL_TIMEOUT if timeout is None else timeout
     if Anthropic is not None:
         kwargs = {}
         if BASE_URL:
@@ -333,18 +345,41 @@ def _build_client():
         else:
             kwargs["auth_token"] = AUTH_TOKEN
         # 明确超时和重试次数：端点不可达时尽快失败，而不是挂十几分钟
-        kwargs["timeout"] = MODEL_TIMEOUT
-        kwargs["max_retries"] = 1
+        kwargs["timeout"] = timeout
+        kwargs["max_retries"] = 1 if max_retries is None else max_retries
         return Anthropic(**kwargs)
 
-    return AnthropicCompatClient(AUTH_TOKEN, BASE_URL, timeout=MODEL_TIMEOUT)
+    return AnthropicCompatClient(AUTH_TOKEN, BASE_URL, timeout=timeout)
 
 
-def _model_failure_message(error) -> str:
+def probe_model(timeout=None):
+    """发一个最小请求探测模型是否可用。
+
+    可用返回 None，否则返回给用户看的提示。超时用 PROBE_TIMEOUT，
+    比正式请求短得多，并且不重试，让问题在几秒内暴露出来。
+    """
+    problem = model_config_error()
+    if problem:
+        return problem
+    timeout = PROBE_TIMEOUT if timeout is None else timeout
+    try:
+        client = _build_client(timeout=timeout, max_retries=0)
+        client.messages.create(
+            model=MODEL,
+            max_tokens=1,
+            messages=[{"role": "user", "content": "ping"}],
+        )
+    except Exception as exc:  # noqa: BLE001 - 探测失败也要转成提示
+        return _model_failure_message(exc, timeout=timeout)
+    return None
+
+
+def _model_failure_message(error, timeout=None) -> str:
     """把模型调用异常翻译成给用户看的提示：哪里错了 + 该去改哪。"""
     raw = str(error) or error.__class__.__name__
     status = getattr(error, "status_code", None) or getattr(error, "code", None)
     lower = raw.lower()
+    timeout = MODEL_TIMEOUT if timeout is None else timeout
 
     if (
         isinstance(error, (TimeoutError, socket.timeout))
@@ -352,7 +387,7 @@ def _model_failure_message(error) -> str:
         or "timeout" in lower
     ):
         hint = (
-            f"模型服务响应超时（{MODEL_TIMEOUT:g} 秒内没有返回），"
+            f"模型服务响应超时（{timeout:g} 秒内没有返回），"
             "可能是网络不通或地址有误。" + CONFIG_HINT
         )
     elif (

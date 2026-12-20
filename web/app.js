@@ -75,6 +75,8 @@
   let speechTimer = null;
   let speechId = 0;
   let serverSpeechPending = false;
+  let infoPollTimer = null;
+  const INFO_POLL_MS = 5000;
 
   // ── 会话 id ────────────────────────────────────────────
   function readSession() {
@@ -974,8 +976,15 @@
           this.renderThinking();
           return;
         }
+        // 开始输出正文，说明思考结束了
+        this.collapseThinking();
         this.liveText += chunk;
         this.scheduleAnswer();
+      },
+
+      /** 思考结束：把正在展开的思考块收起来。 */
+      collapseThinking() {
+        if (this.thinkingParts) this.thinkingParts.details.open = false;
       },
 
       /** 增量来得很快，攒 50ms 再重绘一次 Markdown。 */
@@ -998,12 +1007,13 @@
         if (!this.thinkingParts) {
           const wrap = el("div", "item think");
           const details = el("details");
+          details.open = true; // 思考中先展开，思考结束后再收起
           const summary = el("summary");
           const body = el("div", "item-body");
           details.append(summary, body);
           wrap.appendChild(details);
           step.items.appendChild(wrap);
-          this.thinkingParts = { summary, body };
+          this.thinkingParts = { details, summary, body };
         }
         this.thinkingParts.summary.textContent = `模型思考（${this.liveThinking.length} 字符）`;
         this.thinkingParts.body.textContent = this.liveThinking;
@@ -1015,6 +1025,7 @@
        */
       flushLive() {
         if (this.liveThinking) {
+          this.collapseThinking();
           this.liveThinking = "";
           this.thinkingParts = null;
         }
@@ -1242,6 +1253,7 @@
       },
 
       setAnswer(text) {
+        this.collapseThinking();
         this.hasAnswer = true;
         this.liveText = "";
         answer.innerHTML = renderMarkdown(text);
@@ -1250,6 +1262,7 @@
       finish(kind) {
         if (this.finished) return;
         this.finished = true;
+        this.collapseThinking();
         if (this.renderTimer) {
           clearTimeout(this.renderTimer);
           this.renderTimer = null;
@@ -2033,6 +2046,17 @@
 
   function setConfigError(problem) {
     state.configError = problem || "";
+    if (state.configError) {
+      // 模型不可用：隔几秒重查一次，修好配置/网络恢复后自动撤掉提示
+      if (!infoPollTimer) {
+        infoPollTimer = setInterval(() => {
+          void loadInfo();
+        }, INFO_POLL_MS);
+      }
+    } else if (infoPollTimer) {
+      clearInterval(infoPollTimer);
+      infoPollTimer = null;
+    }
     if (!configBanner || !configBannerText) return;
     if (state.configError) {
       configBannerText.textContent = formatConfigError(state.configError);
@@ -2055,8 +2079,9 @@
       workspaceEl.textContent = `工作目录：${info.workspace || "?"}`;
       workspaceEl.title = info.workspace || "";
 
-      // 后端明确报告配置有问题（缺凭据 / 还是占位值）时提示用户去配模型
-      let problem = info.config_error || "";
+      // 后端明确报告配置有问题（缺凭据 / 还是占位值）或短超时探测失败时，
+      // 提前提示用户去配模型 / 查网络，不用等发送后超时
+      let problem = info.config_error || info.probe_error || "";
       if (!problem && info.has_credentials === false) {
         problem = "未配置模型凭据";
       }

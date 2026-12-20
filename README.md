@@ -9,7 +9,7 @@
 
 ## 快速开始
 
-模型配置从 `.env` 读取（也可直接用环境变量覆盖）：
+模型配置从 `.env` 读取（`.env` 里没写的键再回退到环境变量）：
 
 ```bash
 # .env（已被 .gitignore 忽略，模板见 .env.example）
@@ -99,7 +99,7 @@ pip install -r requirements.txt
 ### 配置读取顺序
 
 `.env` 的查找顺序是 `ANTHROPIC_ENV_FILE` > 当前目录 > 仓库根目录；
-**环境变量优先级高于 `.env`**，所以 CI 里直接 `export FOOL_ANTHROPIC_MODEL=...` 就能覆盖。
+**`.env` 优先级高于环境变量**，改完 `.env` 重启即可生效；`.env` 里没有的键再回退到环境变量。
 
 支持的键（`FOOL_` 前缀优先，其次兼容标准 Anthropic 变量名）：
 

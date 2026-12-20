@@ -331,6 +331,10 @@ const summary = {
   speakTitle: speakButton ? speakButton.title : "",
   notes: root.querySelectorAll(".item.note").map((n) => n.textContent),
   thinking: root.querySelectorAll(".item.think").map((n) => n.textContent),
+  thinkingOpen: root.querySelectorAll(".item.think").map((n) => {
+    const d = n.querySelector("details");
+    return Boolean(d && d.open);
+  }),
   tools: root.querySelectorAll(".tool").map((t) => ({
     label: (t.querySelector(".tool-label") || { textContent: "" }).textContent,
     name: (t.querySelector(".tool-name") || { textContent: "" }).textContent,

@@ -26,7 +26,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def load_dotenv(path: Path) -> Dict[str, str]:
-    """读 .env，不覆盖已存在的环境变量。"""
+    """读 .env 文件内容。"""
     values: Dict[str, str] = {}
     if not path.exists():
         return values
@@ -43,7 +43,7 @@ DOTENV = load_dotenv(REPO_ROOT / ".env")
 
 
 def _setting(name: str, default: Optional[str] = None) -> Optional[str]:
-    return os.environ.get(name) or DOTENV.get(name) or default
+    return DOTENV.get(name) or os.environ.get(name) or default
 
 
 TOKEN = _setting("FOOL_ANTHROPIC_AUTH_TOKEN")

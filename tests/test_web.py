@@ -280,6 +280,22 @@ class WebServerTest(unittest.TestCase):
         self.assertIn("FOOL_ANTHROPIC_AUTH_TOKEN", events[1]["message"])
         self.assertIn("配置", events[1]["message"])
 
+    def test_probe_failure_is_reported_in_info(self) -> None:
+        """启动时探测失败：/api/info 带 probe_error，页面打开即可提示。"""
+        self.server.probe_enabled = True
+        self.addCleanup(setattr, self.server, "probe_enabled", False)
+        with mock.patch.object(
+            mini_agent, "probe_model", return_value="连不上模型服务"
+        ):
+            self.assertEqual(self.server.run_probe(), "连不上模型服务")
+
+        with mock.patch.object(mini_agent, "probe_model") as probe:
+            status, _, body = self.get("/api/info")
+
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["probe_error"], "连不上模型服务")
+        probe.assert_not_called()
+
     def test_chat_streams_every_step(self) -> None:
         events = self.stream_chat("读文件", session_id="sse-demo")
 

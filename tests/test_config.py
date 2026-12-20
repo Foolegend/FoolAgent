@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -53,11 +54,19 @@ class DotenvParserTest(unittest.TestCase):
 
 
 class SettingPrecedenceTest(unittest.TestCase):
-    def test_environment_variable_wins_over_dotenv(self) -> None:
+    def test_dotenv_wins_over_environment_variable(self) -> None:
         os.environ["MINI_AGENT_TEST_KEY"] = "from-env"
         self.addCleanup(os.environ.pop, "MINI_AGENT_TEST_KEY")
         original = mini_agent.DOTENV
         mini_agent.DOTENV = {"MINI_AGENT_TEST_KEY": "from-dotenv"}
+        self.addCleanup(setattr, mini_agent, "DOTENV", original)
+        self.assertEqual(mini_agent._setting("MINI_AGENT_TEST_KEY"), "from-dotenv")
+
+    def test_falls_back_to_environment_when_not_in_dotenv(self) -> None:
+        os.environ["MINI_AGENT_TEST_KEY"] = "from-env"
+        self.addCleanup(os.environ.pop, "MINI_AGENT_TEST_KEY")
+        original = mini_agent.DOTENV
+        mini_agent.DOTENV = {}
         self.addCleanup(setattr, mini_agent, "DOTENV", original)
         self.assertEqual(mini_agent._setting("MINI_AGENT_TEST_KEY"), "from-env")
 
@@ -153,6 +162,47 @@ class CompatClientTest(unittest.TestCase):
         client = mini_agent.AnthropicCompatClient("tok", "https://example.invalid/anthropic/")
         self.assertEqual(client.base_url, "https://example.invalid/anthropic")
         self.assertIs(client.messages, client)
+
+
+class ProbeModelTest(unittest.TestCase):
+    def test_probe_success_uses_short_timeout_without_retry(self) -> None:
+        calls = []
+
+        class FakeMessages:
+            def create(self, **kwargs):
+                calls.append(kwargs)
+                return object()
+
+        class FakeClient:
+            messages = FakeMessages()
+
+        with mock.patch.object(mini_agent, "model_config_error", return_value=None), \
+                mock.patch.object(
+                    mini_agent, "_build_client", return_value=FakeClient()
+                ) as build:
+            self.assertIsNone(mini_agent.probe_model(timeout=2))
+
+        self.assertEqual(build.call_args.kwargs["timeout"], 2)
+        self.assertEqual(build.call_args.kwargs["max_retries"], 0)
+        self.assertEqual(calls[0]["max_tokens"], 1)
+
+    def test_probe_failure_reports_timeout_used(self) -> None:
+        with mock.patch.object(mini_agent, "model_config_error", return_value=None), \
+                mock.patch.object(
+                    mini_agent, "_build_client", side_effect=TimeoutError("timed out")
+                ):
+            problem = mini_agent.probe_model(timeout=2)
+
+        self.assertIn("超时", problem)
+        self.assertIn("2 秒", problem)
+
+    def test_probe_skips_network_when_config_incomplete(self) -> None:
+        with mock.patch.object(
+            mini_agent, "model_config_error", return_value="未配置模型凭据"
+        ), mock.patch.object(
+            mini_agent, "_build_client", side_effect=AssertionError("不该联网")
+        ):
+            self.assertEqual(mini_agent.probe_model(), "未配置模型凭据")
 
 
 if __name__ == "__main__":

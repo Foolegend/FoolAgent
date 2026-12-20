@@ -110,6 +110,24 @@ class WebAppRenderTest(unittest.TestCase):
         ])
         self.assertEqual(len(state["thinking"]), 1)
         self.assertIn("先想一下", state["thinking"][0])
+        # 思考结束后（已经出正文）折叠起来
+        self.assertEqual(state["thinkingOpen"], [False])
+
+    def test_thinking_stays_open_while_still_thinking(self) -> None:
+        state = self.render([
+            {"type": "step", "step": 1},
+            {"type": "thinking_delta", "text": "还在想"},
+        ])
+        self.assertEqual(state["thinkingOpen"], [True])
+
+    def test_thinking_collapses_when_tool_call_starts(self) -> None:
+        state = self.render([
+            {"type": "step", "step": 1},
+            {"type": "thinking_delta", "text": "要看文件"},
+            {"type": "tool_call", "id": "call_1", "name": "read",
+             "input": {"path": "a.txt"}},
+        ])
+        self.assertEqual(state["thinkingOpen"], [False])
 
     # ── 非流式（老协议）事件仍然要能画出来 ────────────────────
 

@@ -65,6 +65,7 @@ MAX_VOICE_BODY = 12_000_000 # 语音 WAV 上限：约 6 分钟 16 kHz 单声道
 MAX_SESSIONS = 200          # 内存里最多保留多少个会话
 CONFIRM_TIMEOUT = 180       # 等用户点确认的最长秒数
 CONFIRM_PING = 15           # 等待期间每多少秒探一次连接还在不在
+PROBE_TTL = 15.0            # 模型探测结果缓存多少秒，过期后 /api/info 会后台重探
 
 # 操作权限模式
 MODE_ASK = "ask"            # 每次写文件/执行命令都要用户点允许
@@ -328,6 +329,9 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         elif path == "/api/info":
             has_client = getattr(self.server, "agent_client", None) is not None
             config_error = "" if has_client else (mini_agent.model_config_error() or "")
+            probe_error = ""
+            if not config_error and getattr(self.server, "probe_enabled", False):
+                probe_error = self.server.refresh_probe()
             self.send_json(200, {
                 "model": mini_agent.MODEL,
                 "base_url": mini_agent.BASE_URL or "",
@@ -336,6 +340,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                 else "标准库兼容客户端",
                 "has_credentials": bool(mini_agent.AUTH_TOKEN),
                 "config_error": config_error,
+                "probe_error": probe_error,
                 "max_loop": mini_agent.MAX_LOOP,
             })
         elif path == "/api/sessions":
@@ -727,10 +732,48 @@ class AgentHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, address, client=None, require_confirm: bool = True):
+    def __init__(
+        self,
+        address,
+        client=None,
+        require_confirm: bool = True,
+        probe_enabled: bool = False,
+    ):
         self.agent_client = client
         self.require_confirm = require_confirm
+        self.probe_enabled = probe_enabled
+        self._probe_lock = threading.Lock()
+        self._probe_error = ""
+        self._probe_checked = False
+        self._probe_at = 0.0
+        self._probe_running = False
         super().__init__(address, AgentRequestHandler)
+
+    def run_probe(self) -> str:
+        """同步探测一次模型并缓存结果；返回错误提示（空串 = 可用）。"""
+        with self._probe_lock:
+            self._probe_running = True
+        try:
+            error = mini_agent.probe_model() or ""
+        except Exception as exc:  # noqa: BLE001 - 探测本身失败也要提示
+            error = str(exc)
+        with self._probe_lock:
+            self._probe_error = error
+            self._probe_checked = True
+            self._probe_at = time.monotonic()
+            self._probe_running = False
+        return error
+
+    def refresh_probe(self) -> str:
+        """返回缓存的探测结果；没探过或过期了就在后台补探一次。"""
+        with self._probe_lock:
+            error = self._probe_error
+            checked = self._probe_checked
+            at = self._probe_at
+            running = self._probe_running
+        if (not checked or time.monotonic() - at >= PROBE_TTL) and not running:
+            threading.Thread(target=self.run_probe, daemon=True).start()
+        return error
 
 
 def create_server(
@@ -738,8 +781,14 @@ def create_server(
     port: int = 8765,
     client=None,
     require_confirm: bool = True,
+    probe_enabled: bool = False,
 ) -> AgentHTTPServer:
-    return AgentHTTPServer((host, port), client=client, require_confirm=require_confirm)
+    return AgentHTTPServer(
+        (host, port),
+        client=client,
+        require_confirm=require_confirm,
+        probe_enabled=probe_enabled,
+    )
 
 
 # ─────────────────────────────────────────────
@@ -781,10 +830,17 @@ def main(argv=None) -> int:
         server = create_server(
             args.host, args.port, client=client,
             require_confirm=not args.no_confirm,
+            probe_enabled=True,
         )
     except OSError as exc:
         print(f"[ERROR] 无法监听 {args.host}:{args.port}：{exc}")
         return 1
+
+    # 启动时先做一次短超时探测，页面打开时就能直接看到不可用提示
+    if client is not None:
+        probe_error = server.run_probe()
+        if probe_error:
+            print(f"[WARN] 模型不可用：{probe_error}")
     actual_port = server.server_address[1]
     display_host = "127.0.0.1" if args.host in ("0.0.0.0", "::", "") else args.host
     url = f"http://{display_host}:{actual_port}/"
