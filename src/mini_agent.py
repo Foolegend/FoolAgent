@@ -142,6 +142,16 @@ def _first_setting(*names):
     return None, None
 
 
+def _positive_int_setting(name, default):
+    """读正整数配置；没设置、非法或 <= 0 时回退默认值。"""
+    raw = _setting(name, "")
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
 MODEL = (
     _setting("FOOL_ANTHROPIC_MODEL")
     or _setting("FOOL_ANTHROPIC_DEFAULT_SONNET_MODEL")
@@ -153,7 +163,7 @@ AUTH_TOKEN, AUTH_TOKEN_SOURCE = _first_setting(
     "ANTHROPIC_AUTH_TOKEN",
     "ANTHROPIC_API_KEY",
 )
-MAX_TOKENS = 8192
+MAX_TOKENS = _positive_int_setting("FOOL_MAX_TOKENS", 8192)
 MAX_LOOP = 30                    # 防止死循环
 # 模型请求超时（秒）：端点不可达时尽快失败并提示，别让界面一直转圈
 try:
@@ -177,7 +187,7 @@ CONFIG_HINT = (
     "FOOL_ANTHROPIC_AUTH_TOKEN、FOOL_ANTHROPIC_MODEL，模板见 .env.example），"
     "改完重启服务。"
 )
-MAX_CONTEXT_CHARS = 600_000     # 上下文上限：不做压缩，超了直接报错让人处理
+MAX_CONTEXT_CHARS = _positive_int_setting("FOOL_MAX_CONTEXT_CHARS", 600_000)
 MAX_BASH_OUTPUT = 20000         # 单次输出上限，防止撑爆上下文
 MAX_DENIALS = 3                 # 用户连续拒绝几次后，提醒模型别再死磕这个方向
 ASSUME_YES_ENV = "DAYU_ASSUME_YES"   # 无头运行时显式放行有副作用的操作

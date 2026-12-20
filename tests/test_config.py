@@ -80,6 +80,26 @@ class SettingPrecedenceTest(unittest.TestCase):
         self.assertEqual(mini_agent._setting("MINI_AGENT_ABSENT_KEY", "fallback"), "fallback")
 
 
+class PositiveIntSettingTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._original = mini_agent.DOTENV
+        self.addCleanup(setattr, mini_agent, "DOTENV", self._original)
+
+    def test_reads_positive_integer(self) -> None:
+        mini_agent.DOTENV = {"FOOL_TEST_LIMIT": "12345"}
+        self.assertEqual(mini_agent._positive_int_setting("FOOL_TEST_LIMIT", 100), 12345)
+
+    def test_invalid_or_non_positive_falls_back_to_default(self) -> None:
+        for raw in ("abc", "0", "-5", "1.5", ""):
+            with self.subTest(raw=raw):
+                mini_agent.DOTENV = {"FOOL_TEST_LIMIT": raw}
+                self.assertEqual(mini_agent._positive_int_setting("FOOL_TEST_LIMIT", 100), 100)
+
+    def test_context_and_max_tokens_defaults_exist(self) -> None:
+        self.assertGreater(mini_agent.MAX_CONTEXT_CHARS, 0)
+        self.assertGreater(mini_agent.MAX_TOKENS, 0)
+
+
 class ClientFactoryTest(unittest.TestCase):
     def test_builds_client_from_config(self) -> None:
         original_model = mini_agent.MODEL

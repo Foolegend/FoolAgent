@@ -108,6 +108,8 @@ pip install -r requirements.txt
 | `FOOL_ANTHROPIC_BASE_URL` / `ANTHROPIC_BASE_URL`                             | 兼容网关地址 | 无（不设置则走官方 API） |
 | `FOOL_ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY` | 鉴权 token   | 无                       |
 | `FOOL_ANTHROPIC_MODEL` / `FOOL_ANTHROPIC_DEFAULT_SONNET_MODEL`             | 模型 ID      | `claude-sonnet-4-5`    |
+| `FOOL_MAX_CONTEXT_CHARS`                                                  | 上下文上限（字符数，超了自动压缩） | `600000` |
+| `FOOL_MAX_TOKENS`                                                         | 单次模型输出上限（`max_tokens`） | `8192` |
 
 ### 客户端
 
