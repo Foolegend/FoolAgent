@@ -20,3 +20,6 @@ venv/
 
 # 长期记忆（本地个人数据，不入库）
 .fool/memory.json
+
+# 临时文件
+tmp/

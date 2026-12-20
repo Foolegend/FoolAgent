@@ -14,6 +14,8 @@
   const resetBtn = document.getElementById("reset");
   const statusEl = document.getElementById("status");
   const modelLine = document.getElementById("model-line");
+  const configBanner = document.getElementById("config-banner");
+  const configBannerText = document.getElementById("config-banner-text");
   const workspaceEl = document.getElementById("workspace");
   const modeEl = document.getElementById("mode");
   const sidebarEl = document.getElementById("sidebar");
@@ -61,6 +63,8 @@
     voice: "idle",
     voiceDetail: "",
     speak: readSpeak(),
+    // 模型没配置好时的原因；非空时页面顶部显示提示并阻止发送
+    configError: "",
   };
 
   const DEFAULT_HINT = "Enter 发送 / Shift+Enter 换行";
@@ -1911,6 +1915,15 @@
     messagesEl.appendChild(turn.root);
     scrollToBottom(true);
 
+    // 模型没配好：不发给后端干等，直接提示去配置 .env
+    if (state.configError) {
+      turn.addError(formatConfigError(state.configError));
+      turn.finish("error");
+      setStatus("error", "未配置模型");
+      inputEl.focus();
+      return;
+    }
+
     state.controller = new AbortController();
     state.running = { id: sessionId, turn, userRow };
     setBusy(true);
@@ -2013,6 +2026,23 @@
   }
 
   // ── 配置信息 ───────────────────────────────────────────
+  function formatConfigError(problem) {
+    const detail = problem || "未配置模型";
+    return `模型不可用：${detail}。模型配置在项目根目录 .env 中（模板见 .env.example），改完请重启服务并刷新页面。`;
+  }
+
+  function setConfigError(problem) {
+    state.configError = problem || "";
+    if (!configBanner || !configBannerText) return;
+    if (state.configError) {
+      configBannerText.textContent = formatConfigError(state.configError);
+      configBanner.hidden = false;
+    } else {
+      configBanner.hidden = true;
+      configBannerText.textContent = "";
+    }
+  }
+
   async function loadInfo() {
     try {
       const response = await fetch("/api/info", { cache: "no-store" });
@@ -2024,6 +2054,13 @@
       modelLine.title = info.base_url || "";
       workspaceEl.textContent = `工作目录：${info.workspace || "?"}`;
       workspaceEl.title = info.workspace || "";
+
+      // 后端明确报告配置有问题（缺凭据 / 还是占位值）时提示用户去配模型
+      let problem = info.config_error || "";
+      if (!problem && info.has_credentials === false) {
+        problem = "未配置模型凭据";
+      }
+      setConfigError(problem);
     } catch (err) {
       modelLine.textContent = "配置读取失败";
       console.warn("读取 /api/info 失败：", err);

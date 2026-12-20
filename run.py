@@ -60,6 +60,11 @@ def title(text: str) -> None:
     print(_c(f"── {text} " + "─" * max(0, 56 - len(text)), "1;36"))
 
 
+def _model_failed(text: str) -> bool:
+    """这一轮的返回是不是模型层失败（调用失败或没配置模型）。"""
+    return any(marker in (text or "") for marker in ("调用模型失败", "模型不可用"))
+
+
 def _one_line(text: str) -> str:
     """把多行回复压成一行，用来在摘要里显示（完整内容已经流式打印过了）。"""
     stripped = (text or "").strip()
@@ -104,8 +109,9 @@ def step_check() -> bool:
     print(f"  MODEL         {mini_agent.MODEL}")
     print(f"  AUTH_TOKEN    {mask(mini_agent.AUTH_TOKEN or '')}")
 
-    if not mini_agent.AUTH_TOKEN:
-        print(fail("缺少凭据：请在 .env 里设置 FOOL_ANTHROPIC_AUTH_TOKEN"))
+    problem = mini_agent.model_config_error()
+    if problem:
+        print(fail(problem))
         return False
     print(ok("凭据已配置"))
 
@@ -138,8 +144,9 @@ def step_live() -> bool:
         print(fail(f"导入 mini_agent 失败：{exc}"))
         return False
 
-    if not mini_agent.AUTH_TOKEN:
-        print(fail("缺少凭据，跳过"))
+    problem = mini_agent.model_config_error()
+    if problem:
+        print(fail(problem))
         return False
 
     try:
@@ -179,8 +186,9 @@ def step_agent(task: str = "") -> bool:
         print(fail(f"导入 mini_agent 失败：{exc}"))
         return False
 
-    if not mini_agent.AUTH_TOKEN:
-        print(fail("缺少凭据，跳过"))
+    problem = mini_agent.model_config_error()
+    if problem:
+        print(fail(problem))
         return False
 
     task = task or (
@@ -207,7 +215,7 @@ def step_agent(task: str = "") -> bool:
         else:
             print(warn("没有找到 hello.py，模型可能改了任务理解"))
             return False
-        if "调用模型失败" in result:
+        if _model_failed(result):
             print(fail("模型调用失败"))
             return False
         return True
@@ -231,7 +239,7 @@ def step_agent_cli(prompt: str) -> bool:
     result = mini_agent.run_agent(prompt, verbose=True, on_text=mini_agent._write_chunk)
     print()
     print(f"  最终回复      {_one_line(result)}（共 {len(result)} 字符）")
-    return "调用模型失败" not in result
+    return not _model_failed(result)
 
 
 def step_chat() -> bool:
@@ -243,8 +251,9 @@ def step_chat() -> bool:
         print(fail(f"导入 mini_agent 失败：{exc}"))
         return False
 
-    if not mini_agent.AUTH_TOKEN:
-        print(fail("缺少凭据，跳过"))
+    problem = mini_agent.model_config_error()
+    if problem:
+        print(fail(problem))
         return False
 
     try:

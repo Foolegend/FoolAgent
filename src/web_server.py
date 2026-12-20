@@ -326,6 +326,8 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             filename, content_type = STATIC_FILES[path]
             self.send_static(filename, content_type)
         elif path == "/api/info":
+            has_client = getattr(self.server, "agent_client", None) is not None
+            config_error = "" if has_client else (mini_agent.model_config_error() or "")
             self.send_json(200, {
                 "model": mini_agent.MODEL,
                 "base_url": mini_agent.BASE_URL or "",
@@ -333,6 +335,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                 "client": "anthropic SDK" if mini_agent.Anthropic is not None
                 else "标准库兼容客户端",
                 "has_credentials": bool(mini_agent.AUTH_TOKEN),
+                "config_error": config_error,
                 "max_loop": mini_agent.MAX_LOOP,
             })
         elif path == "/api/sessions":
@@ -770,8 +773,9 @@ def main(argv=None) -> int:
     try:
         client = mini_agent._build_client()
     except Exception as exc:  # noqa: BLE001
-        print(f"[WARN] 模型客户端初始化失败：{exc}")
-        print("       页面仍会启动，但提问会返回错误；请检查 .env 配置。")
+        print(f"[WARN] 模型不可用：{exc}")
+        print(f"       {mini_agent.CONFIG_HINT}")
+        print("       页面仍会启动，但提问会直接提示去配置模型。")
 
     try:
         server = create_server(

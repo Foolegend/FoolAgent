@@ -156,6 +156,31 @@ class AgentLoopTest(unittest.TestCase):
         result = mini_agent.run_agent("x", client=Boom(), verbose=False)
         self.assertIn("调用模型失败", result)
         self.assertIn("401", result)
+        # 失败提示要告诉用户去检查/配置模型，而不是只丢一串异常
+        self.assertIn("FOOL_ANTHROPIC", result)
+        self.assertIn("配置", result)
+
+    def test_missing_model_config_emits_config_hint(self) -> None:
+        """模型没配置好：发 error 事件并提示去配置，而不是抛异常或卡住。"""
+        events: List[Dict[str, Any]] = []
+        with mock.patch.object(
+            mini_agent,
+            "_build_client",
+            side_effect=RuntimeError("未配置模型凭据：请在 .env 中设置 FOOL_ANTHROPIC_AUTH_TOKEN"),
+        ):
+            result = mini_agent.run_agent("x", verbose=False, on_event=events.append)
+
+        self.assertIn("模型不可用", result)
+        self.assertIn("FOOL_ANTHROPIC_AUTH_TOKEN", result)
+        self.assertIn(".env", result)
+        self.assertEqual([event["type"] for event in events], ["error"])
+        self.assertIn("配置", events[-1]["message"])
+
+    def test_timeout_failure_tells_user_to_check_config(self) -> None:
+        message = mini_agent._model_failure_message(TimeoutError("timed out"))
+        self.assertIn("调用模型失败", message)
+        self.assertIn("超时", message)
+        self.assertIn("FOOL_ANTHROPIC_BASE_URL", message)
 
     def test_tools_and_system_are_passed_to_api(self) -> None:
         client = FakeClient([FakeResponse([text_block("ok")], "end_turn")])

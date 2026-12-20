@@ -258,6 +258,28 @@ class WebServerTest(unittest.TestCase):
         self.assertIn("model", info)
         self.assertIn("workspace", info)
 
+    def test_unconfigured_model_reports_config_error(self) -> None:
+        """模型没配置时：/api/info 带 config_error，对话返回去配置的提示。"""
+        original_client = self.server.agent_client
+        self.server.agent_client = None
+        self.addCleanup(setattr, self.server, "agent_client", original_client)
+        problem = "未配置模型凭据：请在 .env 中设置 FOOL_ANTHROPIC_AUTH_TOKEN"
+
+        with mock.patch.object(mini_agent, "model_config_error", return_value=problem):
+            status, _, body = self.get("/api/info")
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)["config_error"], problem)
+
+            with mock.patch.object(
+                mini_agent, "_build_client", side_effect=RuntimeError(problem)
+            ):
+                events = self.stream_chat("你好", session_id="no-config")
+
+        self.assertEqual(event_types(events), ["session", "error", "done"])
+        self.assertIn("模型不可用", events[1]["message"])
+        self.assertIn("FOOL_ANTHROPIC_AUTH_TOKEN", events[1]["message"])
+        self.assertIn("配置", events[1]["message"])
+
     def test_chat_streams_every_step(self) -> None:
         events = self.stream_chat("读文件", session_id="sse-demo")
 

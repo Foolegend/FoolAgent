@@ -14,6 +14,7 @@ import locale
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import urllib.error
@@ -151,6 +152,21 @@ AUTH_TOKEN, AUTH_TOKEN_SOURCE = _first_setting(
 )
 MAX_TOKENS = 8192
 MAX_LOOP = 30                    # 防止死循环
+# 模型请求超时（秒）：端点不可达时尽快失败并提示，别让界面一直转圈
+try:
+    MODEL_TIMEOUT = float(_setting("FOOL_MODEL_TIMEOUT", "") or 60)
+except (TypeError, ValueError):
+    MODEL_TIMEOUT = 60.0
+if MODEL_TIMEOUT <= 0:
+    MODEL_TIMEOUT = 60.0
+
+# .env.example 里的示例值；原样保留说明用户还没改配置
+PLACEHOLDER_TOKENS = {"your-token-here", "sk-xxx", "replace-me", "changeme"}
+CONFIG_HINT = (
+    "请检查 .env 中的模型配置（FOOL_ANTHROPIC_BASE_URL、"
+    "FOOL_ANTHROPIC_AUTH_TOKEN、FOOL_ANTHROPIC_MODEL，模板见 .env.example），"
+    "改完重启服务。"
+)
 MAX_CONTEXT_CHARS = 600_000     # 上下文上限：不做压缩，超了直接报错让人处理
 MAX_BASH_OUTPUT = 20000         # 单次输出上限，防止撑爆上下文
 MAX_DENIALS = 3                 # 用户连续拒绝几次后，提醒模型别再死磕这个方向
@@ -207,7 +223,7 @@ class AnthropicCompatClient:
 
     supports_streaming = True
 
-    def __init__(self, token, base_url, timeout=120):
+    def __init__(self, token, base_url, timeout=MODEL_TIMEOUT):
         self.token = token
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
@@ -274,18 +290,39 @@ class _ApiResponse:
         self.stop_reason = stop_reason
 
 
+def model_config_error():
+    """检查模型配置：可用返回 None，否则返回给用户看的配置提示。"""
+    if AUTH_TOKEN and AUTH_TOKEN.strip().lower() in PLACEHOLDER_TOKENS:
+        return (
+            "模型凭据还是 .env.example 里的占位值，"
+            "请在 .env 中把 FOOL_ANTHROPIC_AUTH_TOKEN 换成真实 token"
+        )
+    if Anthropic is not None:
+        if not AUTH_TOKEN:
+            return (
+                "未配置模型凭据：请在 .env 中设置 FOOL_ANTHROPIC_AUTH_TOKEN，"
+                "或导出 ANTHROPIC_API_KEY"
+            )
+        return None
+    if not AUTH_TOKEN or not BASE_URL:
+        return (
+            "未配置模型凭据：请在 .env 中设置 FOOL_ANTHROPIC_BASE_URL 和 "
+            "FOOL_ANTHROPIC_AUTH_TOKEN（或安装 anthropic SDK 并导出 ANTHROPIC_API_KEY）"
+        )
+    return None
+
+
 def _build_client():
     """构造真实客户端。
 
     装了官方 SDK 就用 SDK（同时带 base_url 和 token），
     没装就用标准库兼容实现，两者对外接口一致。
     """
+    problem = model_config_error()
+    if problem:
+        raise RuntimeError(problem)
+
     if Anthropic is not None:
-        if not AUTH_TOKEN:
-            raise RuntimeError(
-                "未配置模型凭据：请在 .env 中设置 FOOL_ANTHROPIC_AUTH_TOKEN，"
-                "或导出 ANTHROPIC_API_KEY"
-            )
         kwargs = {}
         if BASE_URL:
             kwargs["base_url"] = BASE_URL
@@ -295,14 +332,55 @@ def _build_client():
             kwargs["api_key"] = AUTH_TOKEN
         else:
             kwargs["auth_token"] = AUTH_TOKEN
+        # 明确超时和重试次数：端点不可达时尽快失败，而不是挂十几分钟
+        kwargs["timeout"] = MODEL_TIMEOUT
+        kwargs["max_retries"] = 1
         return Anthropic(**kwargs)
 
-    if not AUTH_TOKEN or not BASE_URL:
-        raise RuntimeError(
-            "未配置模型凭据：请在 .env 中设置 FOOL_ANTHROPIC_BASE_URL 和 "
-            "FOOL_ANTHROPIC_AUTH_TOKEN（或安装 anthropic SDK 并导出 ANTHROPIC_API_KEY）"
+    return AnthropicCompatClient(AUTH_TOKEN, BASE_URL, timeout=MODEL_TIMEOUT)
+
+
+def _model_failure_message(error) -> str:
+    """把模型调用异常翻译成给用户看的提示：哪里错了 + 该去改哪。"""
+    raw = str(error) or error.__class__.__name__
+    status = getattr(error, "status_code", None) or getattr(error, "code", None)
+    lower = raw.lower()
+
+    if (
+        isinstance(error, (TimeoutError, socket.timeout))
+        or "timed out" in lower
+        or "timeout" in lower
+    ):
+        hint = (
+            f"模型服务响应超时（{MODEL_TIMEOUT:g} 秒内没有返回），"
+            "可能是网络不通或地址有误。" + CONFIG_HINT
         )
-    return AnthropicCompatClient(AUTH_TOKEN, BASE_URL)
+    elif (
+        status in (401, 403)
+        or "401" in raw
+        or "unauthorized" in lower
+        or "invalid api key" in lower
+    ):
+        hint = "模型鉴权失败，请检查 .env 中的 FOOL_ANTHROPIC_AUTH_TOKEN。" + CONFIG_HINT
+    elif (
+        status == 404
+        or "model_not_found" in lower
+        or ("not found" in lower and "model" in lower)
+    ):
+        hint = (
+            "模型或接口地址不存在，请检查 .env 中的 "
+            "FOOL_ANTHROPIC_BASE_URL 和 FOOL_ANTHROPIC_MODEL。"
+        )
+    elif (
+        "connection" in lower
+        or "urlopen error" in lower
+        or "连接" in raw
+        or "name or service not known" in lower
+    ):
+        hint = "连不上模型服务，请检查 .env 中的 FOOL_ANTHROPIC_BASE_URL 和网络。" + CONFIG_HINT
+    else:
+        hint = "模型不可用（服务异常或配置有误）。" + CONFIG_HINT
+    return f"调用模型失败：{raw}\n{hint}"
 
 
 # ─────────────────────────────────────────────
@@ -1280,8 +1358,6 @@ def run_agent(
         {"type": "tool_denied", "id": "...", "name": "bash"}   # 用户拒绝了
         {"type": "final", "text": "..."} / {"type": "error", "message": "..."}
     """
-    if client is None:
-        client = _build_client()  # 真实访问：配置从 .env / 环境变量读
     messages = history if history is not None else []
     messages.append({"role": "user", "content": _clean_input(user_input)})
 
@@ -1310,7 +1386,16 @@ def run_agent(
     def fail(text):
         """出错时先把原因推给前端，再把终止消息补进历史。"""
         emit({"type": "error", "message": text})
+        if verbose:
+            # 交互终端也要看到原因，不能只返回字符串让屏幕一片空白
+            print(f"\n{text}")
         return _stop(messages, text)
+
+    if client is None:
+        try:
+            client = _build_client()  # 真实访问：配置从 .env / 环境变量读
+        except Exception as e:  # noqa: BLE001 - 配置缺失也要明确告诉用户去改哪
+            return fail(f"模型不可用：{e}\n{CONFIG_HINT}")
 
     # 客户端支持流式就流式：模型边生成，文字边往外送
     streaming = _supports_streaming(client)
@@ -1369,7 +1454,7 @@ def run_agent(
                 messages=list(messages),
             )
         except Exception as e:
-            return fail(f"调用模型失败：{e}")
+            return fail(_model_failure_message(e))
 
         # 2. 把模型输出追加进历史
         content = [

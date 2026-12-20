@@ -455,6 +455,35 @@ button {
   background: rgba(255, 255, 255, 0.03);
 }
 
+/* ── 模型配置提示 ─────────────────────────── */
+
+.config-banner {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: calc(100% - 44px);
+  max-width: 920px;
+  margin: 12px auto 0;
+  padding: 10px 14px;
+  border: 1px solid rgba(248, 113, 113, 0.45);
+  border-radius: 10px;
+  background: var(--danger-soft);
+  color: #fecaca;
+  font-size: 13px;
+  line-height: 1.55;
+  word-break: break-word;
+}
+
+.config-banner[hidden] {
+  display: none;
+}
+
+.config-banner-icon {
+  flex: 0 0 auto;
+  line-height: 1.55;
+}
+
 /* ── 消息区 ───────────────────────────────── */
 
 .messages {

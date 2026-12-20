@@ -90,6 +90,44 @@ class ClientFactoryTest(unittest.TestCase):
         self.assertTrue(hasattr(client, "messages"))
         self.assertTrue(hasattr(client.messages, "create"))
 
+    def test_placeholder_token_is_reported_as_unconfigured(self) -> None:
+        original_token = mini_agent.AUTH_TOKEN
+        original_url = mini_agent.BASE_URL
+        original_anthropic = mini_agent.Anthropic
+        mini_agent.AUTH_TOKEN = "your-token-here"
+        mini_agent.BASE_URL = "https://example.invalid/anthropic"
+        mini_agent.Anthropic = None
+
+        def restore() -> None:
+            mini_agent.AUTH_TOKEN = original_token
+            mini_agent.BASE_URL = original_url
+            mini_agent.Anthropic = original_anthropic
+
+        self.addCleanup(restore)
+
+        problem = mini_agent.model_config_error()
+        self.assertIsNotNone(problem)
+        self.assertIn("占位", problem)
+        with self.assertRaises(RuntimeError) as caught:
+            mini_agent._build_client()
+        self.assertIn("占位", str(caught.exception))
+
+    def test_configured_has_no_config_error(self) -> None:
+        original_token = mini_agent.AUTH_TOKEN
+        original_url = mini_agent.BASE_URL
+        original_anthropic = mini_agent.Anthropic
+        mini_agent.AUTH_TOKEN = "token-for-test"
+        mini_agent.BASE_URL = "https://example.invalid/anthropic"
+        mini_agent.Anthropic = None
+
+        def restore() -> None:
+            mini_agent.AUTH_TOKEN = original_token
+            mini_agent.BASE_URL = original_url
+            mini_agent.Anthropic = original_anthropic
+
+        self.addCleanup(restore)
+        self.assertIsNone(mini_agent.model_config_error())
+
     def test_missing_credentials_raise_clear_error(self) -> None:
         original_url = mini_agent.BASE_URL
         original_token = mini_agent.AUTH_TOKEN
